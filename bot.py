@@ -6,8 +6,10 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from pymongo import MongoClient
 
-# Python 3.14-ൽ Pyrogram import ചെയ്യുമ്പോൾ MainThread-ൽ event loop ഉണ്ടാക്കാൻ
-asyncio.set_event_loop(asyncio.new_event_loop())
+# Python 3.12+ / 3.14: Pyrogram import cheyyunnathinu munpe oru event loop undaakkanam.
+# Aa athe loop thanne avasanam run_until_complete-il use cheyyanam (asyncio.run alla).
+loop = asyncio.new_event_loop()
+asyncio.set_event_loop(loop)
 
 from pyrogram import Client, filters, idle
 from pyrogram.enums import ChatMemberStatus
@@ -15,7 +17,34 @@ from pyrogram.errors import UserNotParticipant
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 
-# ---------------- HEALTH SERVER (KOYEB PORT 8000) ----------------
+# ---------------- CONFIG (ellam Koyeb Environment Variables-il idanam) ----------------
+def required(name: str) -> str:
+    value = os.getenv(name)
+    if not value:
+        raise RuntimeError(f"Environment variable '{name}' set cheythittilla.")
+    return value
+
+
+API_ID = int(required("API_ID"))
+API_HASH = required("API_HASH")
+
+MAIN_BOT_TOKEN = required("MAIN_BOT_TOKEN")
+FILE_BOT_TOKEN = required("FILE_BOT_TOKEN")
+FILE_BOT_USERNAME = required("FILE_BOT_USERNAME")  # @ illathe
+
+MONGO_URI = required("MONGO_URI")
+DB_NAME = os.getenv("DB_NAME", "FcsonicBotDB")
+
+DB_CHANNEL_ID = int(required("DB_CHANNEL_ID"))
+REQ_CHANNEL_ID = int(required("REQ_CHANNEL_ID"))
+
+START_IMAGE = os.getenv("START_IMAGE", "img/startingimg.jpg")
+MAIN_CHANNEL_URL = os.getenv("MAIN_CHANNEL_URL", "https://t.me/")
+UPDATE_CHANNEL_URL = os.getenv("UPDATE_CHANNEL_URL", "https://t.me/")
+# ---------------------------------------------------------------------------------------
+
+
+# ---------------- HEALTH SERVER (Koyeb port 8000) ----------------
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -30,37 +59,10 @@ def start_health_server():
     port = int(os.getenv("PORT", "8000"))
     server = HTTPServer(("0.0.0.0", port), HealthHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    print(f"🩺 Health server listening on port {port}", flush=True)
+    print(f"Health server listening on port {port}", flush=True)
 
 
-# ---------------- CONFIG ----------------
-API_ID = int(os.getenv("API_ID", "33010025"))
-API_HASH = os.getenv("API_HASH", "913a04cfbc16b90e1065a9eaf172437e")
-
-MAIN_BOT_TOKEN = os.getenv(
-    "MAIN_BOT_TOKEN", "9119154339:AAEZpL34Y2Rs3if1o0BCUEe5dw_e3rsamMI"
-)
-FILE_BOT_TOKEN = os.getenv(
-    "FILE_BOT_TOKEN", "9088758300:AAGBdAab3xgdf6ZzBf0m0Vu9enh1x4usQ0E"
-)
-FILE_BOT_USERNAME = os.getenv("FILE_BOT_USERNAME", "Fcfilesreciver_bot")
-
-MONGO_URI = os.getenv(
-    "MONGO_URI",
-    "mongodb+srv://Netflixpro:387919123@bot0.kufzhla.mongodb.net/?retryWrites=true&w=majority&appName=Bot0",
-)
-DB_NAME = os.getenv("DB_NAME", "FcsonicBotDB")
-
-DB_CHANNEL_ID = int(os.getenv("DB_CHANNEL_ID", "-1002211915531"))
-REQ_CHANNEL_ID = int(os.getenv("REQ_CHANNEL_ID", "-1001757707981"))
-
-START_IMAGE = os.getenv("START_IMAGE", "img/startingimg.jpg")
-MAIN_CHANNEL_URL = os.getenv("MAIN_CHANNEL_URL", "https://t.me/+m8r1dd556cVlZTE1")
-UPDATE_CHANNEL_URL = os.getenv(
-    "UPDATE_CHANNEL_URL", "https://t.me/+qfe9ymVEb8cyN2I1"
-)
-# ----------------------------------------
-
+# ---------------- DATABASE ----------------
 mongo_client = MongoClient(MONGO_URI)
 db = mongo_client[DB_NAME]
 files_col = db["files"]
@@ -68,10 +70,12 @@ req_col = db["join_requests"]
 
 try:
     mongo_client.admin.command("ping")
-    print("✅ MongoDB connected successfully!", flush=True)
+    print("MongoDB connected successfully!", flush=True)
 except Exception as e:
-    print("❌ MongoDB connection error:", e, flush=True)
+    print("MongoDB connection error:", e, flush=True)
 
+
+# ---------------- CLIENTS ----------------
 main_bot = Client(
     "MainSearchBot",
     api_id=API_ID,
@@ -97,13 +101,13 @@ async def get_main_bot_username(client) -> str:
     return _cached_main_username
 
 
-# 1. Request Channel Join Requests Track Cheyyaan (Main Bot)
+# 1. Request channel join requests track cheyyaan (Main Bot)
 @main_bot.on_chat_join_request(filters.chat(REQ_CHANNEL_ID))
 async def handle_join_request(client, join_request):
     if not join_request.from_user:
         return
     user_id = join_request.from_user.id
-    print("🔔 Join request from:", user_id, flush=True)
+    print("Join request from:", user_id, flush=True)
     req_col.update_one(
         {"user_id": user_id},
         {"$set": {"user_id": user_id, "status": "requested"}},
@@ -126,12 +130,12 @@ async def has_requested_or_joined(client, user_id: int) -> bool:
     except UserNotParticipant:
         return False
     except Exception as e:
-        print("⚠️ get_chat_member error:", e, flush=True)
+        print("get_chat_member error:", e, flush=True)
 
     return False
 
 
-# 2. DB Channel-il Varunna Files Auto-Save Cheyyaan (File Bot)
+# 2. DB channel-il varunna files auto-save cheyyaan (File Bot)
 @file_bot.on_message(
     filters.chat(DB_CHANNEL_ID) & (filters.document | filters.video | filters.audio)
 )
@@ -158,20 +162,17 @@ async def index_channel_file(client, message):
         {"$set": doc},
         upsert=True,
     )
-    print(f"📁 Indexed: {file_name}", flush=True)
+    print(f"Indexed: {file_name}", flush=True)
 
 
-# 3. Group & DM Movie Search Cheyyumbol Buttons Kaanikkaan (Main Bot)
+# 3. Group & DM-il file search cheyyumbol buttons kaanikkaan (Main Bot)
 @main_bot.on_message(filters.text & ~filters.command(["start", "help"]))
 async def group_search(client, message):
     if not message.text:
         return
 
     text = message.text.strip()
-    if text.startswith("/"):
-        return
-
-    if len(text) < 2:
+    if text.startswith("/") or len(text) < 2:
         return
 
     regex = {"$regex": re.escape(text), "$options": "i"}
@@ -181,9 +182,7 @@ async def group_search(client, message):
 
     if not results:
         if message.chat.type.name == "PRIVATE":
-            await message.reply_text(
-                f"❌ `{text}` enna perilenkilum file database-il kandilla."
-            )
+            await message.reply_text(f"❌ `{text}` enna perilulla file kandilla.")
         return
 
     main_username = await get_main_bot_username(client)
@@ -191,7 +190,7 @@ async def group_search(client, message):
     for item in results:
         size_mb = round((item.get("file_size") or 0) / (1024 * 1024), 1)
         title_text = (item.get("title") or item.get("file_name") or "File")[:35]
-        label = f"🎬 {title_text} [{size_mb} MB]"
+        label = f"📁 {title_text} [{size_mb} MB]"
         deep_link = f"https://t.me/{main_username}?start=get_{item['file_unique_id']}"
         buttons.append([InlineKeyboardButton(label, url=deep_link)])
 
@@ -201,7 +200,7 @@ async def group_search(client, message):
     )
 
 
-# 4. Main Bot /start: Photo + Caption + Inline Buttons
+# 4. Main Bot /start: photo + caption + inline buttons
 @main_bot.on_message(filters.private & filters.command("start"))
 async def main_start_handler(client, message):
     if not message.from_user:
@@ -209,7 +208,7 @@ async def main_start_handler(client, message):
 
     user_id = message.from_user.id
     args = message.command[1] if len(message.command) > 1 else None
-    print("📩 Main bot DM /start from:", user_id, message.command, flush=True)
+    print("Main bot DM /start from:", user_id, message.command, flush=True)
 
     if args and args.startswith("get_"):
         unique_id = args.replace("get_", "", 1)
@@ -232,7 +231,7 @@ async def main_start_handler(client, message):
                 ]
             )
             await message.reply_text(
-                "⚠️ Download button kittaan munpu Request Channel-il join request ayakkuka, ennit **Try Again** click cheyyuka.",
+                "⚠️ File kittaan munpu Request Channel-il join request ayakkuka, ennit **Try Again** click cheyyuka.",
                 reply_markup=keyboard,
             )
             return
@@ -256,8 +255,8 @@ async def main_start_handler(client, message):
     user_name = message.from_user.first_name or "there"
 
     caption_text = (
-        f"👋 **Hey {user_name} I'M SO I T** 💙 **A SUPER-FAST AUTOFILTER BOT**\n"
-        "**WITH A LARGE COLLECTION OF FILES**\n"
+        f"👋 **Hey {user_name}!** 💙 **A SUPER-FAST FILE SEARCH BOT**\n"
+        "**FILE-INTE PERU TYPE CHEYYUKA, FILE KITTUM**\n"
         "**ADD ME TO YOUR GROUP TO SEE MY FEATURES** ✨"
     )
 
@@ -270,7 +269,7 @@ async def main_start_handler(client, message):
                 )
             ],
             [
-                InlineKeyboardButton("🎬 MAIN CHANNEL 🎬", url=MAIN_CHANNEL_URL),
+                InlineKeyboardButton("📁 MAIN CHANNEL 📁", url=MAIN_CHANNEL_URL),
                 InlineKeyboardButton("📢 UPDATE CHANNEL 📢", url=UPDATE_CHANNEL_URL),
             ],
             [
@@ -289,29 +288,26 @@ async def main_start_handler(client, message):
             )
             return
         except Exception as e:
-            print("⚠️ Start photo error:", e, flush=True)
+            print("Start photo error:", e, flush=True)
 
-    await message.reply_text(
-        caption_text,
-        reply_markup=buttons,
-    )
+    await message.reply_text(caption_text, reply_markup=buttons)
 
 
 @main_bot.on_callback_query(filters.regex("^(show_commands|show_search)$"))
 async def start_buttons_callback(client, callback_query):
     if callback_query.data == "show_commands":
         await callback_query.answer(
-            "/start - Bot start cheyyaan\nMovie name type cheythaal files kittum!",
+            "/start - Bot start cheyyaan\nFile-inte peru type cheythaal file kittum!",
             show_alert=True,
         )
     elif callback_query.data == "show_search":
         await callback_query.answer(
-            "Group-il or ee DM-il movie name type cheythu search cheyyuka!",
+            "Group-il or ee DM-il file-inte peru type cheythu search cheyyuka!",
             show_alert=True,
         )
 
 
-# 5. Second Bot /start: Direct File Delivery
+# 5. Second Bot /start: direct file delivery
 @file_bot.on_message(filters.private & filters.command("start"))
 async def file_bot_start_handler(client, message):
     if not message.from_user:
@@ -319,11 +315,11 @@ async def file_bot_start_handler(client, message):
 
     user_id = message.from_user.id
     args = message.command[1] if len(message.command) > 1 else None
-    print("📥 File bot DM /start from:", user_id, message.command, flush=True)
+    print("File bot DM /start from:", user_id, message.command, flush=True)
 
     if not args or not args.startswith("dl_"):
         await message.reply_text(
-            "👋 Files download cheyyaan group-il ninnu movie search cheythu Download button click cheyyuka."
+            "👋 File download cheyyaan group-il ninnu file search cheythu Download button click cheyyuka."
         )
         return
 
@@ -341,7 +337,7 @@ async def file_bot_start_handler(client, message):
             caption=f"**{file_doc.get('title', 'File')}**",
         )
     except Exception as e:
-        print("❌ File send error:", e, flush=True)
+        print("File send error:", e, flush=True)
         await message.reply_text(f"❌ File send cheyyaan pattiyilla: `{e}`")
 
 
@@ -355,7 +351,7 @@ async def main():
             await main_bot.stop()
         raise
 
-    print("🚀 Both Main Bot and File Sender Bot are running...", flush=True)
+    print("Both Main Bot and File Sender Bot are running...", flush=True)
     try:
         await idle()
     finally:
@@ -366,4 +362,5 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    # asyncio.run() alla, nammal ettavum mukalil undaakkiya athe loop thanne use cheyyanam
+    loop.run_until_complete(main())
