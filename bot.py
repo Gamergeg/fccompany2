@@ -1,15 +1,33 @@
 import asyncio
-
-asyncio.set_event_loop(asyncio.new_event_loop())
-
 import os
 import re
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from pymongo import MongoClient
 from pyrogram import Client, filters, idle
 from pyrogram.enums import ChatMemberStatus
 from pyrogram.errors import UserNotParticipant
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+
+# ---------------- HEALTH SERVER (KOYEB PORT 8000) ----------------
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, format, *args):
+        pass
+
+
+def start_health_server():
+    port = int(os.getenv("PORT", "8000"))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"🩺 Health server listening on port {port}")
+
 
 # ---------------- CONFIG ----------------
 API_ID = int(os.getenv("API_ID", "33010025"))
@@ -183,7 +201,6 @@ async def main_start_handler(client, message):
     args = message.command[1] if len(message.command) > 1 else None
     print("📩 Main bot DM /start from:", user_id, message.command)
 
-    # Deep-link file request flow (`get_<file_unique_id>`)
     if args and args.startswith("get_"):
         unique_id = args.replace("get_", "", 1)
 
@@ -225,7 +242,6 @@ async def main_start_handler(client, message):
         )
         return
 
-    # Normal /start: Single Photo + Caption + Buttons
     main_username = await get_main_bot_username(client)
     user_name = message.from_user.first_name or "there"
 
@@ -320,11 +336,13 @@ async def file_bot_start_handler(client, message):
 
 
 async def main():
+    start_health_server()
     await main_bot.start()
     try:
         await file_bot.start()
     except Exception:
-        await main_bot.stop()
+        if main_bot.is_initialized:
+            await main_bot.stop()
         raise
 
     print("🚀 Both Main Bot and File Sender Bot are running...")
