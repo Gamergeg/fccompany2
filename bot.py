@@ -5,6 +5,10 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from pymongo import MongoClient
+
+# Python 3.14-ൽ Pyrogram import ചെയ്യുമ്പോൾ MainThread-ൽ event loop ഉണ്ടാക്കാൻ
+asyncio.set_event_loop(asyncio.new_event_loop())
+
 from pyrogram import Client, filters, idle
 from pyrogram.enums import ChatMemberStatus
 from pyrogram.errors import UserNotParticipant
