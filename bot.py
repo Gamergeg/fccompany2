@@ -330,11 +330,6 @@ async def file_bot_start_handler(client, message):
         return
 
     try:
-        try:
-            await client.get_chat(file_doc["chat_id"])
-        except Exception:
-            pass
-
         await client.copy_message(
             chat_id=user_id,
             from_chat_id=file_doc["chat_id"],
