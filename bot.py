@@ -30,15 +30,19 @@ def start_health_server():
     port = int(os.getenv("PORT", "8000"))
     server = HTTPServer(("0.0.0.0", port), HealthHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    print(f"🩺 Health server listening on port {port}")
+    print(f"🩺 Health server listening on port {port}", flush=True)
 
 
 # ---------------- CONFIG ----------------
 API_ID = int(os.getenv("API_ID", "33010025"))
 API_HASH = os.getenv("API_HASH", "913a04cfbc16b90e1065a9eaf172437e")
 
-MAIN_BOT_TOKEN = os.getenv("MAIN_BOT_TOKEN", "9119154339:AAEZpL34Y2Rs3if1o0BCUEe5dw_e3rsamMI")
-FILE_BOT_TOKEN = os.getenv("FILE_BOT_TOKEN", "9088758300:AAGBdAab3xgdf6ZzBf0m0Vu9enh1x4usQ0E")
+MAIN_BOT_TOKEN = os.getenv(
+    "MAIN_BOT_TOKEN", "9119154339:AAEZpL34Y2Rs3if1o0BCUEe5dw_e3rsamMI"
+)
+FILE_BOT_TOKEN = os.getenv(
+    "FILE_BOT_TOKEN", "9088758300:AAGBdAab3xgdf6ZzBf0m0Vu9enh1x4usQ0E"
+)
 FILE_BOT_USERNAME = os.getenv("FILE_BOT_USERNAME", "Fcfilesreciver_bot")
 
 MONGO_URI = os.getenv(
@@ -51,8 +55,10 @@ DB_CHANNEL_ID = int(os.getenv("DB_CHANNEL_ID", "-1002211915531"))
 REQ_CHANNEL_ID = int(os.getenv("REQ_CHANNEL_ID", "-1001757707981"))
 
 START_IMAGE = os.getenv("START_IMAGE", "img/startingimg.jpg")
-MAIN_CHANNEL_URL = os.getenv("MAIN_CHANNEL_URL", "https://t.me/+GM50XJ43tQ8yODg1")
-REQUEST_CHANNEL_URL = os.getenv("REQUEST_CHANNEL_URL", "https://t.me/your_request_channel")
+MAIN_CHANNEL_URL = os.getenv("MAIN_CHANNEL_URL", "https://t.me/+m8r1dd556cVlZTE1")
+UPDATE_CHANNEL_URL = os.getenv(
+    "UPDATE_CHANNEL_URL", "https://t.me/+qfe9ymVEb8cyN2I1"
+)
 # ----------------------------------------
 
 mongo_client = MongoClient(MONGO_URI)
@@ -62,9 +68,9 @@ req_col = db["join_requests"]
 
 try:
     mongo_client.admin.command("ping")
-    print("✅ MongoDB connected successfully!")
+    print("✅ MongoDB connected successfully!", flush=True)
 except Exception as e:
-    print("❌ MongoDB connection error:", e)
+    print("❌ MongoDB connection error:", e, flush=True)
 
 main_bot = Client(
     "MainSearchBot",
@@ -97,7 +103,7 @@ async def handle_join_request(client, join_request):
     if not join_request.from_user:
         return
     user_id = join_request.from_user.id
-    print("🔔 Join request from:", user_id)
+    print("🔔 Join request from:", user_id, flush=True)
     req_col.update_one(
         {"user_id": user_id},
         {"$set": {"user_id": user_id, "status": "requested"}},
@@ -120,7 +126,7 @@ async def has_requested_or_joined(client, user_id: int) -> bool:
     except UserNotParticipant:
         return False
     except Exception as e:
-        print("⚠️ get_chat_member error:", e)
+        print("⚠️ get_chat_member error:", e, flush=True)
 
     return False
 
@@ -152,7 +158,7 @@ async def index_channel_file(client, message):
         {"$set": doc},
         upsert=True,
     )
-    print(f"📁 Indexed: {file_name}")
+    print(f"📁 Indexed: {file_name}", flush=True)
 
 
 # 3. Group & DM Movie Search Cheyyumbol Buttons Kaanikkaan (Main Bot)
@@ -203,7 +209,7 @@ async def main_start_handler(client, message):
 
     user_id = message.from_user.id
     args = message.command[1] if len(message.command) > 1 else None
-    print("📩 Main bot DM /start from:", user_id, message.command)
+    print("📩 Main bot DM /start from:", user_id, message.command, flush=True)
 
     if args and args.startswith("get_"):
         unique_id = args.replace("get_", "", 1)
@@ -215,7 +221,7 @@ async def main_start_handler(client, message):
                 )
                 req_url = invite.invite_link
             except Exception:
-                req_url = REQUEST_CHANNEL_URL
+                req_url = UPDATE_CHANNEL_URL
 
             main_username = await get_main_bot_username(client)
             retry_url = f"https://t.me/{main_username}?start={args}"
@@ -265,7 +271,7 @@ async def main_start_handler(client, message):
             ],
             [
                 InlineKeyboardButton("🎬 MAIN CHANNEL 🎬", url=MAIN_CHANNEL_URL),
-                InlineKeyboardButton("📩 REQUEST 📩", url=REQUEST_CHANNEL_URL),
+                InlineKeyboardButton("📢 UPDATE CHANNEL 📢", url=UPDATE_CHANNEL_URL),
             ],
             [
                 InlineKeyboardButton("⚙️ COMMANDS ⚙️", callback_data="show_commands"),
@@ -283,7 +289,7 @@ async def main_start_handler(client, message):
             )
             return
         except Exception as e:
-            print("⚠️ Start photo error:", e)
+            print("⚠️ Start photo error:", e, flush=True)
 
     await message.reply_text(
         caption_text,
@@ -313,7 +319,7 @@ async def file_bot_start_handler(client, message):
 
     user_id = message.from_user.id
     args = message.command[1] if len(message.command) > 1 else None
-    print("📥 File bot DM /start from:", user_id, message.command)
+    print("📥 File bot DM /start from:", user_id, message.command, flush=True)
 
     if not args or not args.startswith("dl_"):
         await message.reply_text(
@@ -335,7 +341,7 @@ async def file_bot_start_handler(client, message):
             caption=f"**{file_doc.get('title', 'File')}**",
         )
     except Exception as e:
-        print("❌ File send error:", e)
+        print("❌ File send error:", e, flush=True)
         await message.reply_text(f"❌ File send cheyyaan pattiyilla: `{e}`")
 
 
@@ -349,7 +355,7 @@ async def main():
             await main_bot.stop()
         raise
 
-    print("🚀 Both Main Bot and File Sender Bot are running...")
+    print("🚀 Both Main Bot and File Sender Bot are running...", flush=True)
     try:
         await idle()
     finally:
