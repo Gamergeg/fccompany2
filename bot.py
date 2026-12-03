@@ -1,11 +1,15 @@
 import asyncio
+
+asyncio.set_event_loop(asyncio.new_event_loop())
+
 import os
 import re
+
+from pymongo import MongoClient
 from pyrogram import Client, filters, idle
 from pyrogram.enums import ChatMemberStatus
 from pyrogram.errors import UserNotParticipant
-from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-from pymongo import MongoClient
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 # ---------------- CONFIG ----------------
 API_ID = int(os.getenv("API_ID", "33010025"))
