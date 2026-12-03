@@ -1,0 +1,337 @@
+import asyncio
+import os
+import re
+from pyrogram import Client, filters, idle
+from pyrogram.enums import ChatMemberStatus
+from pyrogram.errors import UserNotParticipant
+from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from pymongo import MongoClient
+
+# ---------------- CONFIG ----------------
+API_ID = int(os.getenv("API_ID", "33010025"))
+API_HASH = os.getenv("API_HASH", "913a04cfbc16b90e1065a9eaf172437e")
+
+MAIN_BOT_TOKEN = os.getenv("MAIN_BOT_TOKEN", "9119154339:AAEZpL34Y2Rs3if1o0BCUEe5dw_e3rsamMI")
+FILE_BOT_TOKEN = os.getenv("FILE_BOT_TOKEN", "9088758300:AAGBdAab3xgdf6ZzBf0m0Vu9enh1x4usQ0E")
+FILE_BOT_USERNAME = os.getenv("FILE_BOT_USERNAME", "Fcfilesreciver_bot")
+
+MONGO_URI = os.getenv(
+    "MONGO_URI",
+    "mongodb+srv://Netflixpro:387919123@bot0.kufzhla.mongodb.net/?retryWrites=true&w=majority&appName=Bot0",
+)
+DB_NAME = os.getenv("DB_NAME", "FcsonicBotDB")
+
+DB_CHANNEL_ID = int(os.getenv("DB_CHANNEL_ID", "-1002211915531"))
+REQ_CHANNEL_ID = int(os.getenv("REQ_CHANNEL_ID", "-1001757707981"))
+
+START_IMAGE = os.getenv("START_IMAGE", "img/startingimg.jpg")
+MAIN_CHANNEL_URL = os.getenv("MAIN_CHANNEL_URL", "https://t.me/+GM50XJ43tQ8yODg1")
+REQUEST_CHANNEL_URL = os.getenv("REQUEST_CHANNEL_URL", "https://t.me/your_request_channel")
+# ----------------------------------------
+
+mongo_client = MongoClient(MONGO_URI)
+db = mongo_client[DB_NAME]
+files_col = db["files"]
+req_col = db["join_requests"]
+
+try:
+    mongo_client.admin.command("ping")
+    print("✅ MongoDB connected successfully!")
+except Exception as e:
+    print("❌ MongoDB connection error:", e)
+
+main_bot = Client(
+    "MainSearchBot",
+    api_id=API_ID,
+    api_hash=API_HASH,
+    bot_token=MAIN_BOT_TOKEN,
+)
+
+file_bot = Client(
+    "FileSenderBot",
+    api_id=API_ID,
+    api_hash=API_HASH,
+    bot_token=FILE_BOT_TOKEN,
+)
+
+_cached_main_username = None
+
+
+async def get_main_bot_username(client) -> str:
+    global _cached_main_username
+    if not _cached_main_username:
+        me = await client.get_me()
+        _cached_main_username = me.username
+    return _cached_main_username
+
+
+# 1. Request Channel Join Requests Track Cheyyaan (Main Bot)
+@main_bot.on_chat_join_request(filters.chat(REQ_CHANNEL_ID))
+async def handle_join_request(client, join_request):
+    if not join_request.from_user:
+        return
+    user_id = join_request.from_user.id
+    print("🔔 Join request from:", user_id)
+    req_col.update_one(
+        {"user_id": user_id},
+        {"$set": {"user_id": user_id, "status": "requested"}},
+        upsert=True,
+    )
+
+
+async def has_requested_or_joined(client, user_id: int) -> bool:
+    if req_col.find_one({"user_id": user_id}) is not None:
+        return True
+
+    try:
+        member = await client.get_chat_member(REQ_CHANNEL_ID, user_id)
+        if member.status in {
+            ChatMemberStatus.OWNER,
+            ChatMemberStatus.ADMINISTRATOR,
+            ChatMemberStatus.MEMBER,
+        }:
+            return True
+    except UserNotParticipant:
+        return False
+    except Exception as e:
+        print("⚠️ get_chat_member error:", e)
+
+    return False
+
+
+# 2. DB Channel-il Varunna Files Auto-Save Cheyyaan (File Bot)
+@file_bot.on_message(
+    filters.chat(DB_CHANNEL_ID) & (filters.document | filters.video | filters.audio)
+)
+async def index_channel_file(client, message):
+    media = message.document or message.video or message.audio
+    if not media:
+        return
+
+    file_name = getattr(media, "file_name", None) or message.caption or "Untitled_File"
+    clean_title = re.sub(r"[._-]+", " ", file_name).strip()
+
+    doc = {
+        "file_id": media.file_id,
+        "file_unique_id": media.file_unique_id,
+        "file_name": file_name,
+        "title": clean_title,
+        "file_size": media.file_size,
+        "msg_id": message.id,
+        "chat_id": message.chat.id,
+    }
+
+    files_col.update_one(
+        {"file_unique_id": media.file_unique_id},
+        {"$set": doc},
+        upsert=True,
+    )
+    print(f"📁 Indexed: {file_name}")
+
+
+# 3. Group & DM Movie Search Cheyyumbol Buttons Kaanikkaan (Main Bot)
+@main_bot.on_message(filters.text & ~filters.command(["start", "help"]))
+async def group_search(client, message):
+    if not message.text:
+        return
+
+    text = message.text.strip()
+    if text.startswith("/"):
+        return
+
+    if len(text) < 2:
+        return
+
+    regex = {"$regex": re.escape(text), "$options": "i"}
+    results = list(
+        files_col.find({"$or": [{"title": regex}, {"file_name": regex}]}).limit(8)
+    )
+
+    if not results:
+        if message.chat.type.name == "PRIVATE":
+            await message.reply_text(
+                f"❌ `{text}` enna perilenkilum file database-il kandilla."
+            )
+        return
+
+    main_username = await get_main_bot_username(client)
+    buttons = []
+    for item in results:
+        size_mb = round((item.get("file_size") or 0) / (1024 * 1024), 1)
+        title_text = (item.get("title") or item.get("file_name") or "File")[:35]
+        label = f"🎬 {title_text} [{size_mb} MB]"
+        deep_link = f"https://t.me/{main_username}?start=get_{item['file_unique_id']}"
+        buttons.append([InlineKeyboardButton(label, url=deep_link)])
+
+    await message.reply_text(
+        f"**Search Results for:** `{text}`",
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+
+
+# 4. Main Bot /start: Photo + Caption + Inline Buttons
+@main_bot.on_message(filters.private & filters.command("start"))
+async def main_start_handler(client, message):
+    if not message.from_user:
+        return
+
+    user_id = message.from_user.id
+    args = message.command[1] if len(message.command) > 1 else None
+    print("📩 Main bot DM /start from:", user_id, message.command)
+
+    # Deep-link file request flow (`get_<file_unique_id>`)
+    if args and args.startswith("get_"):
+        unique_id = args.replace("get_", "", 1)
+
+        if not await has_requested_or_joined(client, user_id):
+            try:
+                invite = await client.create_chat_invite_link(
+                    REQ_CHANNEL_ID, creates_join_request=True
+                )
+                req_url = invite.invite_link
+            except Exception:
+                req_url = REQUEST_CHANNEL_URL
+
+            main_username = await get_main_bot_username(client)
+            retry_url = f"https://t.me/{main_username}?start={args}"
+            keyboard = InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("📢 Join Request Channel", url=req_url)],
+                    [InlineKeyboardButton("🔄 Try Again", url=retry_url)],
+                ]
+            )
+            await message.reply_text(
+                "⚠️ Download button kittaan munpu Request Channel-il join request ayakkuka, ennit **Try Again** click cheyyuka.",
+                reply_markup=keyboard,
+            )
+            return
+
+        file_doc = files_col.find_one({"file_unique_id": unique_id})
+        if not file_doc:
+            await message.reply_text("❌ File database-il kandilla.")
+            return
+
+        download_url = f"https://t.me/{FILE_BOT_USERNAME}?start=dl_{unique_id}"
+        keyboard = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("⬇️ Download File", url=download_url)]]
+        )
+        await message.reply_text(
+            f"✅ Verification complete!\nFile download cheyyaan thazhe ulla **Download** button click cheyyuka:\n\n**{file_doc.get('title', 'File')}**",
+            reply_markup=keyboard,
+        )
+        return
+
+    # Normal /start: Single Photo + Caption + Buttons
+    main_username = await get_main_bot_username(client)
+    user_name = message.from_user.first_name or "there"
+
+    caption_text = (
+        f"👋 **Hey {user_name} I'M SO I T** 💙 **A SUPER-FAST AUTOFILTER BOT**\n"
+        "**WITH A LARGE COLLECTION OF FILES**\n"
+        "**ADD ME TO YOUR GROUP TO SEE MY FEATURES** ✨"
+    )
+
+    buttons = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "➕ ADD ME TO YOUR GROUP ➕",
+                    url=f"https://t.me/{main_username}?startgroup=true",
+                )
+            ],
+            [
+                InlineKeyboardButton("🎬 MAIN CHANNEL 🎬", url=MAIN_CHANNEL_URL),
+                InlineKeyboardButton("📩 REQUEST 📩", url=REQUEST_CHANNEL_URL),
+            ],
+            [
+                InlineKeyboardButton("⚙️ COMMANDS ⚙️", callback_data="show_commands"),
+                InlineKeyboardButton("🔍 SEARCH 🔍", callback_data="show_search"),
+            ],
+        ]
+    )
+
+    if START_IMAGE and os.path.exists(START_IMAGE):
+        try:
+            await message.reply_photo(
+                photo=START_IMAGE,
+                caption=caption_text,
+                reply_markup=buttons,
+            )
+            return
+        except Exception as e:
+            print("⚠️ Start photo error:", e)
+
+    await message.reply_text(
+        caption_text,
+        reply_markup=buttons,
+    )
+
+
+@main_bot.on_callback_query(filters.regex("^(show_commands|show_search)$"))
+async def start_buttons_callback(client, callback_query):
+    if callback_query.data == "show_commands":
+        await callback_query.answer(
+            "/start - Bot start cheyyaan\nMovie name type cheythaal files kittum!",
+            show_alert=True,
+        )
+    elif callback_query.data == "show_search":
+        await callback_query.answer(
+            "Group-il or ee DM-il movie name type cheythu search cheyyuka!",
+            show_alert=True,
+        )
+
+
+# 5. Second Bot /start: Direct File Delivery
+@file_bot.on_message(filters.private & filters.command("start"))
+async def file_bot_start_handler(client, message):
+    if not message.from_user:
+        return
+
+    user_id = message.from_user.id
+    args = message.command[1] if len(message.command) > 1 else None
+    print("📥 File bot DM /start from:", user_id, message.command)
+
+    if not args or not args.startswith("dl_"):
+        await message.reply_text(
+            "👋 Files download cheyyaan group-il ninnu movie search cheythu Download button click cheyyuka."
+        )
+        return
+
+    unique_id = args.replace("dl_", "", 1)
+    file_doc = files_col.find_one({"file_unique_id": unique_id})
+    if not file_doc:
+        await message.reply_text("❌ File database-il kandilla.")
+        return
+
+    try:
+        await client.copy_message(
+            chat_id=user_id,
+            from_chat_id=file_doc["chat_id"],
+            message_id=file_doc["msg_id"],
+            caption=f"**{file_doc.get('title', 'File')}**",
+        )
+    except Exception as e:
+        print("❌ File send error:", e)
+        await message.reply_text(f"❌ File send cheyyaan pattiyilla: `{e}`")
+
+
+async def main():
+    await main_bot.start()
+    try:
+        await file_bot.start()
+    except Exception:
+        await main_bot.stop()
+        raise
+
+    print("🚀 Both Main Bot and File Sender Bot are running...")
+    try:
+        await idle()
+    finally:
+        if main_bot.is_initialized:
+            await main_bot.stop()
+        if file_bot.is_initialized:
+            await file_bot.stop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
