@@ -16,7 +16,7 @@ asyncio.set_event_loop(loop)
 from pyrogram import Client, filters, idle
 from pyrogram.enums import ChatMemberStatus, ChatType
 from pyrogram.errors import FloodWait, MessageNotModified, UserNotParticipant
-from pyrogram.handlers import MessageHandler
+from pyrogram.handlers import MessageHandler, EditedMessageHandler
 from pyrogram.types import (
     ChatJoinRequest,
     InlineKeyboardButton,
@@ -81,6 +81,7 @@ tokens_col = db["dl_tokens"]
 del_col = db["auto_delete"]
 batch_col = db["batches"]
 search_pages_col = db["search_pages"]
+users_col = db["bot_users"]
 
 try:
     mongo_client.admin.command("ping")
@@ -113,6 +114,7 @@ DEFAULT_SETTINGS = {
     "next_page_btn": "➡️ Next Page",
     "prev_page_btn": "⬅️ Previous Page",
     "movie_not_found_msg": "😕 ഫയൽ കിട്ടിയില്ല. സ്പെല്ലിംഗ് ഒന്ന് ചെക്ക് ചെയ്യൂ.",
+    "movie_not_found_buttons": [],
     # Request
     "request_enabled": bool(DEFAULT_REQ_CHANNEL_ID),
     "request_channels": (
@@ -334,6 +336,7 @@ def main_kb(cfg: dict) -> InlineKeyboardMarkup:
             InlineKeyboardButton("🤖 File Bot", callback_data="st_menu:fb"),
             InlineKeyboardButton("🔗 Batch Link", callback_data="st_batch"),
         ],
+        [InlineKeyboardButton("📊 About / Bot Stats", callback_data="st_about")],
         [InlineKeyboardButton("❌ Close", callback_data="st_close")],
     ])
 
@@ -347,6 +350,7 @@ def search_text(cfg: dict) -> str:
         f"➡️ **Next Button:** `{cfg.get('next_page_btn')}`\n"
         f"⬅️ **Previous Button:** `{cfg.get('prev_page_btn')}`\n"
         f"😕 **Not Found Msg:** {cfg.get('movie_not_found_msg')}\n"
+        f"🔗 **Not Found Buttons:** `{len(cfg.get('movie_not_found_buttons', []) or [])}`\n"
         f"⏱️ **Auto Delete:** `{mins(cfg.get('search_del_min'))}`"
     )
 
@@ -362,9 +366,65 @@ def search_kb(cfg: dict) -> InlineKeyboardMarkup:
             InlineKeyboardButton("⬅️ Previous Button", callback_data="st_edit:prev_page_btn"),
         ],
         [InlineKeyboardButton("😕 Not Found Msg", callback_data="st_edit:movie_not_found_msg")],
+        [InlineKeyboardButton("🔗 Not Found Buttons", callback_data="st_nf_buttons")],
         [InlineKeyboardButton(f"⏱️ Delete: {mins(cfg.get('search_del_min'))}", callback_data="st_num:search_del_min")],
         [InlineKeyboardButton("⬅️ Back", callback_data="st_back")],
     ])
+
+
+def not_found_buttons_text(cfg: dict) -> str:
+    buttons = cfg.get("movie_not_found_buttons", []) or []
+    if not buttons:
+        return "🔗 **Movie Not Found Buttons**\n\nഇപ്പോൾ ബട്ടണുകൾ ഒന്നുമില്ല. Add Button അമർത്തി ചേർക്കാം.\nFormat: `Button Name | https://example.com`"
+    lines = ["🔗 **Movie Not Found Buttons**\n"]
+    for i, b in enumerate(buttons, 1):
+        lines.append(f"{i}. **{b.get('text', 'Button')}** — `{b.get('url', '')}`")
+    return "\n".join(lines)
+
+def not_found_buttons_kb(cfg: dict) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton("➕ Add Button", callback_data="st_nf_btn_add")]]
+    for i, b in enumerate(cfg.get("movie_not_found_buttons", []) or []):
+        rows.append([
+            InlineKeyboardButton(f"✏️ Edit: {b.get('text', 'Button')[:20]}", callback_data=f"st_nf_btn_edit:{i}"),
+            InlineKeyboardButton("🗑️ Remove", callback_data=f"st_nf_btn_del:{i}"),
+        ])
+    rows.append([InlineKeyboardButton("⬅️ Back", callback_data="st_menu:search")])
+    return InlineKeyboardMarkup(rows)
+
+def not_found_markup(cfg: dict):
+    rows, row = [], []
+    for b in cfg.get("movie_not_found_buttons", []) or []:
+        label, url = str(b.get("text") or "Link")[:64], str(b.get("url") or "")
+        if label and url.startswith(("http://", "https://", "tg://")):
+            row.append(InlineKeyboardButton(label, url=url))
+            if len(row) == 2:
+                rows.append(row)
+                row = []
+    if row:
+        rows.append(row)
+    return InlineKeyboardMarkup(rows) if rows else None
+
+def record_user(user):
+    if not user:
+        return
+    users_col.update_one(
+        {"_id": int(user.id)},
+        {"$set": {"first_name": getattr(user, "first_name", None),
+                  "username": getattr(user, "username", None),
+                  "last_seen": datetime.now(timezone.utc)}},
+        upsert=True,
+    )
+
+def about_text() -> str:
+    try:
+        file_count = files_col.count_documents({})
+        user_count = users_col.count_documents({})
+        return ("📊 **Bot About / Statistics**\n\n"
+                f"📁 **Saved Files:** `{file_count:,}`\n"
+                f"👥 **Users:** `{user_count:,}`")
+    except Exception as e:
+        print(f"[ABOUT STATS ERROR] {e}", flush=True)
+        return "📊 **Bot About / Statistics**\n\nStats ഇപ്പോൾ ലഭ്യമല്ല. MongoDB connection പരിശോധിക്കുക."
 
 
 def req_text(cfg: dict) -> str:
@@ -809,7 +869,7 @@ async def gate_view(user_id: int, kind: str, key: str):
     target = resolve_target(kind, key)
     if not target:
         cfg = get_settings()
-        return "missing", (cfg.get("movie_not_found_msg") or DEFAULT_SETTINGS["movie_not_found_msg"]), None
+        return "missing", (cfg.get("movie_not_found_msg") or DEFAULT_SETTINGS["movie_not_found_msg"]), not_found_markup(cfg)
     ok, msg, btns = await check_access(user_id, kind, key)
     if not ok:
         return "blocked", msg, InlineKeyboardMarkup(btns)
@@ -837,6 +897,42 @@ async def settings_cb(client, cq):
 
     data = cq.data
     cfg = get_settings()
+
+    if data == "st_about":
+        await safe_edit(cq.message, about_text(), InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Refresh", callback_data="st_about")], [InlineKeyboardButton("⬅️ Back", callback_data="st_back")]]))
+        return
+
+    if data == "st_nf_buttons":
+        ADMIN_STATES.pop(uid, None)
+        await safe_edit(cq.message, not_found_buttons_text(cfg), not_found_buttons_kb(cfg))
+        return
+
+    if data == "st_nf_btn_add":
+        ADMIN_STATES[uid] = {"step": "add_nf_btn", "data": {}}
+        await safe_edit(cq.message, "➕ **Movie Not Found Button ചേർക്കുക**\n\n`Button Name | https://example.com` എന്ന ഫോർമാറ്റിൽ അയക്കൂ.\nറദ്ദാക്കാൻ `/cancel`:")
+        return
+
+    if data.startswith("st_nf_btn_edit:"):
+        idx = as_int(data.split(":", 1)[1], -1)
+        buttons = list(cfg.get("movie_not_found_buttons", []) or [])
+        if not (0 <= idx < len(buttons)):
+            await cq.answer("Button ലഭിച്ചില്ല.", show_alert=True)
+            return
+        ADMIN_STATES[uid] = {"step": "edit_nf_btn", "index": idx, "data": {}}
+        b = buttons[idx]
+        await safe_edit(cq.message, f"✏️ **Button Edit**\nനിലവിൽ: **{b.get('text')}** — `{b.get('url')}`\n\n`Button Name | https://example.com` അയക്കൂ:")
+        return
+
+    if data.startswith("st_nf_btn_del:"):
+        idx = as_int(data.split(":", 1)[1], -1)
+        buttons = list(cfg.get("movie_not_found_buttons", []) or [])
+        if 0 <= idx < len(buttons):
+            buttons.pop(idx)
+            save_settings({"movie_not_found_buttons": buttons})
+        updated = get_settings()
+        await cq.answer("Removed")
+        await safe_edit(cq.message, not_found_buttons_text(updated), not_found_buttons_kb(updated))
+        return
 
     if data == "st_close":
         ADMIN_STATES.pop(uid, None)
@@ -1095,7 +1191,7 @@ async def page_navigation_cb(client, cq):
     if not page_text or not markup:
         cfg = get_settings()
         not_found = cfg.get("movie_not_found_msg") or DEFAULT_SETTINGS["movie_not_found_msg"]
-        await safe_edit(cq.message, not_found, None)
+        await safe_edit(cq.message, not_found, not_found_markup(cfg))
         await cq.answer()
         return
     await safe_edit(cq.message, page_text, markup)
@@ -1134,6 +1230,7 @@ async def group_or_admin_text(client, message):
         return
 
     uid = message.from_user.id
+    record_user(message.from_user)
     text = message.text.strip()
 
     # ---------- Admin step handling (private) ----------
@@ -1223,6 +1320,34 @@ async def group_or_admin_text(client, message):
                 f"✅ **File Button added!** ({b_text})\n\n" + file_buttons_text(updated),
                 reply_markup=file_buttons_kb(updated),
             )
+            return
+
+        if step in ("add_nf_btn", "edit_nf_btn"):
+            if "|" not in text:
+                await message.reply_text("⚠️ `Button Name | https://example.com` എന്ന ഫോർമാറ്റിൽ അയക്കൂ.")
+                return
+            b_text, b_url = [x.strip() for x in text.split("|", 1)]
+            if not b_text or not b_url.startswith(("http://", "https://", "tg://")):
+                await message.reply_text("⚠️ ശരിയായ button name, URL നൽകുക.")
+                return
+            buttons = list(cfg.get("movie_not_found_buttons", []) or [])
+            if step == "edit_nf_btn":
+                idx = state.get("index", -1)
+                if not (0 <= idx < len(buttons)):
+                    ADMIN_STATES.pop(uid, None)
+                    await message.reply_text("⚠️ Button കണ്ടെത്താനായില്ല. വീണ്ടും Settings തുറക്കൂ.")
+                    return
+                buttons[idx] = {"text": b_text[:64], "url": b_url}
+            else:
+                # Telegram inline keyboard allows up to 100 buttons in one markup.
+                if len(buttons) >= 100:
+                    await message.reply_text("⚠️ Telegram limit കാരണം പരമാവധി 100 buttons മാത്രമേ ചേർക്കാൻ കഴിയൂ.")
+                    return
+                buttons.append({"text": b_text[:64], "url": b_url})
+            save_settings({"movie_not_found_buttons": buttons})
+            ADMIN_STATES.pop(uid, None)
+            updated = get_settings()
+            await message.reply_text("✅ Movie Not Found Button അപ്ഡേറ്റ് ചെയ്തു!\n\n" + not_found_buttons_text(updated), reply_markup=not_found_buttons_kb(updated))
             return
 
         if step == "add_start_btn":
@@ -1320,7 +1445,7 @@ async def group_or_admin_text(client, message):
 
     if not total:
         not_found = cfg.get("movie_not_found_msg") or DEFAULT_SETTINGS["movie_not_found_msg"]
-        sent = await message.reply_text(not_found)
+        sent = await message.reply_text(not_found, reply_markup=not_found_markup(cfg))
         schedule_delete("main", sent.chat.id, [sent.id], cfg.get("search_del_min"))
         return
 
@@ -1370,7 +1495,8 @@ async def admin_batch_file(client, message):
     item = {"chat_id": DB_CHANNEL_ID, "msg_id": copied.id, "file_name": file_name, "file_unique_id": media.file_unique_id}
     state["data"].setdefault("items", []).append(item)
 
-    # Search-ilum kittaan index cheyyunnu
+    # Search-ilum kittaan index cheyyunnu; avoid stale index for replaced message.
+    files_col.delete_many({"chat_id": DB_CHANNEL_ID, "msg_id": copied.id, "file_unique_id": {"$ne": media.file_unique_id}})
     files_col.update_one(
         {"file_unique_id": media.file_unique_id},
         {"$set": {
@@ -1424,6 +1550,8 @@ async def send_start_message(message):
 
 @main_bot.on_message(filters.command(["start", "help"]))
 async def start_cmd(client, message):
+    if message.from_user:
+        record_user(message.from_user)
     arg = message.command[1] if len(message.command) > 1 else ""
 
     if message.chat.type == ChatType.PRIVATE and message.from_user and arg.startswith("batch_"):
@@ -1431,14 +1559,14 @@ async def start_cmd(client, message):
         batch = batch_col.find_one({"_id": batch_key})
         if not batch or not batch.get("items"):
             cfg = get_settings()
-            await message.reply_text(cfg.get("movie_not_found_msg") or DEFAULT_SETTINGS["movie_not_found_msg"])
+            await message.reply_text(cfg.get("movie_not_found_msg") or DEFAULT_SETTINGS["movie_not_found_msg"], reply_markup=not_found_markup(cfg))
             return
         token = await create_listing_session(message.from_user.id, message.chat.id, "batch", batch_key=batch_key)
         main_user = await get_main_bot_username()
         page_text, markup, total = await render_listing_page(token, 0, main_user)
         if not page_text or not markup:
             cfg = get_settings()
-            await message.reply_text(cfg.get("movie_not_found_msg") or DEFAULT_SETTINGS["movie_not_found_msg"])
+            await message.reply_text(cfg.get("movie_not_found_msg") or DEFAULT_SETTINGS["movie_not_found_msg"], reply_markup=not_found_markup(cfg))
             return
         sent = await message.reply_text(page_text, reply_markup=markup)
         schedule_delete("main", sent.chat.id, [sent.id], get_settings().get("search_del_min"))
@@ -1461,6 +1589,8 @@ async def index_channel_file(client, message):
     if not media:
         return
     file_name = getattr(media, "file_name", None) or message.caption or "Untitled_File"
+    # Same channel post edit/replacement: remove obsolete unique_id entry for this message.
+    files_col.delete_many({"chat_id": message.chat.id, "msg_id": message.id, "file_unique_id": {"$ne": media.file_unique_id}})
     files_col.update_one(
         {"file_unique_id": media.file_unique_id},
         {"$set": {
@@ -1510,19 +1640,34 @@ async def deliver_items(client, chat_id: int, items: list, user) -> list:
             .replace("{user_name}", user_name)
             .replace("{username}", username)
         )[:1024]
-        for _ in range(2):
+        last_error = None
+        for attempt in range(3):
             try:
                 m = await client.copy_message(
                     chat_id, it["chat_id"], it["msg_id"],
                     caption=cap, reply_markup=extra_markup,
                 )
                 sent_ids.append(m.id)
+                last_error = None
                 break
             except FloodWait as e:
                 await asyncio.sleep(e.value + 1)
             except Exception as e:
-                print(f"[SEND FILE ERROR] {it}: {e}", flush=True)
-                break
+                last_error = e
+                print(f"[SEND FILE ERROR] attempt={attempt + 1}/3 item={it}: {e}", flush=True)
+                if attempt < 2:
+                    await asyncio.sleep(attempt + 1)
+        if last_error is not None:
+            # Remove the index only if the source post is confirmed missing.
+            # Do not erase it when the bot merely has a temporary permission/API issue.
+            try:
+                source = await client.get_messages(it.get("chat_id"), it.get("msg_id"))
+                source_missing = (source is None) or bool(getattr(source, "empty", False))
+                if source_missing:
+                    files_col.delete_many({"chat_id": it.get("chat_id"), "msg_id": it.get("msg_id")})
+                    print(f"[STALE INDEX REMOVED] chat={it.get('chat_id')} msg={it.get('msg_id')}", flush=True)
+            except Exception as db_error:
+                print(f"[STALE INDEX CHECK ERROR] {db_error}; keeping index row", flush=True)
         if len(items) > 1:
             await asyncio.sleep(0.5)
     return sent_ids
@@ -1576,6 +1721,10 @@ async def start_file_bot(token: str):
         in_memory=True,
     )
     new.add_handler(MessageHandler(
+        index_channel_file,
+        filters.chat(DB_CHANNEL_ID) & (filters.document | filters.video | filters.audio),
+    ))
+    new.add_handler(EditedMessageHandler(
         index_channel_file,
         filters.chat(DB_CHANNEL_ID) & (filters.document | filters.video | filters.audio),
     ))
