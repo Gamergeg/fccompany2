@@ -745,17 +745,24 @@ async def handle_join_request(client, join_request: ChatJoinRequest):
     )
 
 
-async def is_channel_member(cid: int, uid: int) -> bool:
-    """Telegram channel membership check; accepts owner/admin/member/restricted-member."""
+async def is_channel_member(cid: int, uid: int):
+    """Return True/False for known membership, None when Telegram cannot verify it.
+
+    getChatMember is reliable for other users only when this bot is an admin in
+    the target channel. Treat API/permission failures as UNKNOWN, not as LEFT;
+    otherwise already-joined users get a false Join/Request wall.
+    """
     try:
         member = await main_bot.get_chat_member(int(cid), int(uid))
     except UserNotParticipant:
         return False
     except Exception as e:
-        # Bot API getChatMember needs the bot to be an admin in the target channel
-        # for reliable checks of other users. Keep this visible in the bot logs.
-        print(f"[MEMBER CHECK ERROR] chat={cid}, user={uid}: {e}", flush=True)
-        return False
+        print(
+            f"[MEMBER CHECK UNKNOWN] chat={cid}, user={uid}: {type(e).__name__}: {e}. "
+            "Ensure MAIN BOT is admin in this channel.",
+            flush=True,
+        )
+        return None
 
     status = getattr(member, "status", None)
     status = getattr(status, "value", status)
@@ -765,7 +772,21 @@ async def is_channel_member(cid: int, uid: int) -> bool:
         return True
     if status == "restricted":
         return bool(getattr(member, "is_member", False))
+    # LEFT / BANNED and any other explicit non-member status.
     return False
+
+
+async def main_bot_is_channel_admin(cid: int) -> bool:
+    """Check whether the main bot has the admin rights needed for membership checks."""
+    try:
+        me = await main_bot.get_me()
+        member = await main_bot.get_chat_member(int(cid), int(me.id))
+        status = getattr(member, "status", None)
+        status = getattr(status, "value", status)
+        return str(status).lower() in {"owner", "creator", "administrator", "admin"}
+    except Exception as e:
+        print(f"[CHANNEL ADMIN CHECK ERROR] chat={cid}: {e}", flush=True)
+        return False
 
 
 async def check_access(user_id: int, kind: str, key: str):
@@ -793,13 +814,18 @@ async def check_access(user_id: int, kind: str, key: str):
             # A pending join request is enough: do not show Request button again.
             # Also check actual membership so already-joined users pass even if
             # their old request record is missing from MongoDB.
-            ok = await is_channel_member(cid, uid)
-            if not ok:
-                request_doc = req_col.find_one({"user_id": uid, "chat_id": cid})
-                ok = bool(request_doc and request_doc.get("status") in (None, "requested", "approved"))
-            if not ok:
-                need = True
-                buttons.append([InlineKeyboardButton(req_btn, url=link)])
+            membership = await is_channel_member(cid, uid)
+            request_doc = req_col.find_one({"user_id": uid, "chat_id": cid})
+            has_requested = bool(
+                request_doc and request_doc.get("status") in (None, "requested", "approved")
+            )
+            # Joined users pass. A pending request also passes (no duplicate
+            # Request button). If Telegram cannot verify membership due to bot
+            # permissions/API trouble, do not falsely block a legitimate user.
+            if membership is True or has_requested or membership is None:
+                continue
+            need = True
+            buttons.append([InlineKeyboardButton(req_btn, url=link)])
         if need:
             messages.append((cfg.get("request_msg") or "").strip() or DEFAULT_SETTINGS["request_msg"])
 
@@ -809,7 +835,10 @@ async def check_access(user_id: int, kind: str, key: str):
             raw_cid, link = ch.get("chat_id"), (ch.get("link") or "").strip()
             if raw_cid is None or not link:
                 continue
-            if not await is_channel_member(int(raw_cid), uid):
+            membership = await is_channel_member(int(raw_cid), uid)
+            # Only show Join when Telegram explicitly confirms LEFT/BANNED.
+            # UNKNOWN means permission/API issue; avoid a false-positive gate.
+            if membership is False:
                 need = True
                 buttons.append([InlineKeyboardButton(join_btn, url=link)])
         if need:
@@ -1393,9 +1422,16 @@ async def group_or_admin_text(client, message):
             updated = get_settings()
             note = ""
             try:
-                await main_bot.get_chat(cid)
-            except Exception:
-                note = "\n⚠️ Main bot-ന് ഈ ചാനൽ access ഇല്ല. Main bot-നെ അവിടെ **Admin** ആക്കുക!"
+                chat = await main_bot.get_chat(cid)
+                if not await main_bot_is_channel_admin(cid):
+                    note = (
+                        "\n⚠️ Main bot-ന് channel access ഉണ്ടെങ്കിലും **Admin അല്ല**. "
+                        "Already-joined users-ന്റെ membership ശരിയായി verify ചെയ്യാൻ "
+                        "Main bot-നെ ആ channel-ൽ Admin ആക്കുക."
+                    )
+            except Exception as e:
+                print(f"[CHANNEL SETUP ERROR] {cid}: {e}", flush=True)
+                note = "\n⚠️ Main bot-ന് ഈ channel access ഇല്ല. Main bot-നെ channel-ൽ Admin ആക്കുക!"
             if is_req:
                 await message.reply_text(f"✅ Request Channel ആഡ് ചെയ്തു!{note}\n\n" + req_text(updated), reply_markup=req_kb(updated))
             else:
@@ -1761,7 +1797,15 @@ async def warmup_channels():
             continue
         try:
             chat = await main_bot.get_chat(int(cid))
-            print(f"[CHANNEL OK] {cid} -> {chat.title}", flush=True)
+            is_admin = await main_bot_is_channel_admin(int(cid))
+            if is_admin:
+                print(f"[CHANNEL OK] {cid} -> {chat.title} (main bot is admin)", flush=True)
+            else:
+                print(
+                    f"[CHANNEL WARNING] {cid} -> {chat.title}: MAIN BOT IS NOT ADMIN. "
+                    "Membership checks may be UNKNOWN; add main bot as channel admin.",
+                    flush=True,
+                )
         except Exception as e:
             print(f"[CHANNEL ERROR] {cid}: {e} (Main bot-ne ee channel-il ADMIN aakkuka)", flush=True)
     try:
