@@ -103,6 +103,8 @@ DEFAULT_SETTINGS = {
     "join_enabled": False,
     "join_channels": [],
     "join_msg": "⚠️ Movie/File ലഭിക്കാൻ താഴെ കാണുന്ന ചാനലിൽ **Join** ചെയ്യുക (Join ചെയ്താൽ മാത്രമേ മൂവി കിട്ടൂ), എന്നിട്ട് **Try Again** ക്ലിക്ക് ചെയ്യുക.",
+    "get_file_msg": "✅ Verification പൂർത്തിയായി! ഫയൽ എടുക്കാൻ താഴെയുള്ള ബട്ടൺ ക്ലിക്ക് ചെയ്യുക:\n\n**{file_name}**",
+    "get_file_btn": "⬇️ Get The File",
 }
 
 
@@ -164,7 +166,7 @@ async def get_main_bot_username(client) -> str:
 # ---------------- SETTINGS UI ----------------
 def settings_summary_text(cfg: dict) -> str:
     st_msg = cfg.get("start_text") or ""
-    st_preview = st_msg if len(st_msg) <= 130 else st_msg[:130] + "..."
+    st_preview = st_msg if len(st_msg) <= 120 else st_msg[:120] + "..."
     photo_lbl = "Set ✅" if cfg.get("start_photo") else "None ❌"
     btns = cfg.get("start_buttons", [])
     btn_lbl = f"{len(btns)} Extra" if btns else ("Default" if cfg.get("use_default_start_buttons", True) else "None")
@@ -178,7 +180,9 @@ def settings_summary_text(cfg: dict) -> str:
         f"📩 **Request:** `{'ON ✅' if cfg.get('request_enabled') else 'OFF ❌'}` ({len(cfg.get('request_channels', []))} ch)\n"
         f"💬 **Request Msg:** {cfg.get('request_msg')}\n"
         f"➕ **Join:** `{'ON ✅' if cfg.get('join_enabled') else 'OFF ❌'}` ({len(cfg.get('join_channels', []))} ch)\n"
-        f"💬 **Join Msg:** {cfg.get('join_msg')}"
+        f"💬 **Join Msg:** {cfg.get('join_msg')}\n"
+        f"🎟️ **Get File Btn:** `{cfg.get('get_file_btn')}`\n"
+        f"📄 **Get File Msg:** {cfg.get('get_file_msg')}"
     )
 
 
@@ -193,7 +197,7 @@ def main_settings_kb(cfg: dict) -> InlineKeyboardMarkup:
             InlineKeyboardButton("🖼️ Start Photo", callback_data="st_photo"),
         ],
         [
-            InlineKeyboardButton("➕ Start Buttons", callback_data="st_btns_menu"),
+            InlineKeyboardButton("🔘 Start Buttons", callback_data="st_btns_menu"),
             InlineKeyboardButton(f"📦 MB: {mb_st}", callback_data="st_mb"),
         ],
         [
@@ -205,6 +209,10 @@ def main_settings_kb(cfg: dict) -> InlineKeyboardMarkup:
             InlineKeyboardButton("✏️ Join Msg", callback_data="st_join_msg"),
         ],
         [
+            InlineKeyboardButton("✏️ Get File Msg", callback_data="st_get_msg"),
+            InlineKeyboardButton("🔘 Get File Btn", callback_data="st_get_btn"),
+        ],
+        [
             InlineKeyboardButton("❌ Close", callback_data="st_close"),
         ],
     ])
@@ -214,7 +222,11 @@ def start_buttons_text(cfg: dict) -> str:
     btns = cfg.get("start_buttons", [])
     if not btns:
         mode = "Default buttons" if cfg.get("use_default_start_buttons", True) else "No custom buttons"
-        return f"🔘 **Start Buttons**\n\nനിലവിൽ Extra buttons ഒന്നും ഇല്ല ({mode}).\nപുതിയ ബട്ടൺ ചേർക്കാൻ **➕ Add Button** ഞെക്കുക."
+        return (
+            f"🔘 **Start Buttons**\n\n"
+            f"നിലവിൽ Extra buttons ഒന്നും ഇല്ല ({mode}).\n"
+            "പുതിയ ബട്ടൺ ചേർക്കാൻ **➕ Add Button** ഞെക്കുക."
+        )
 
     lines = ["🔘 **Start Buttons**\n\n**നിലവിലുള്ള ബട്ടണുകൾ:**"]
     for idx, b in enumerate(btns, start=1):
@@ -282,10 +294,11 @@ def join_menu_kb(cfg: dict) -> InlineKeyboardMarkup:
 # ---------------- JOIN REQUEST & ACCESS CHECK ----------------
 @main_bot.on_chat_join_request()
 async def handle_join_request(client, join_request: ChatJoinRequest):
-    if not join_request.from_user:
+    if not join_request.from_user or not join_request.chat:
         return
-    user_id = join_request.from_user.id
-    chat_id = join_request.chat.id
+    user_id = int(join_request.from_user.id)
+    chat_id = int(join_request.chat.id)
+    print(f"[JOIN REQUEST] user_id={user_id}, chat_id={chat_id}", flush=True)
     req_col.update_one(
         {"user_id": user_id, "chat_id": chat_id},
         {"$set": {"user_id": user_id, "chat_id": chat_id, "status": "requested"}},
@@ -294,29 +307,49 @@ async def handle_join_request(client, join_request: ChatJoinRequest):
 
 
 async def check_request_and_join_access(client, user_id: int, retry_url: str):
+    """
+    Request-ഉം Join-ഉം പൂർണ്ണമായും വെവ്വേറെ ചെക്ക് ചെയ്യുന്നു.
+    Returns: (is_allowed, prompt_message, buttons_rows)
+    """
     cfg = get_settings()
+    uid = int(user_id)
     buttons = []
     messages = []
 
-    if cfg.get("request_enabled"):
+    req_enabled = bool(cfg.get("request_enabled"))
+    join_enabled = bool(cfg.get("join_enabled"))
+
+    # 1. JOIN REQUEST CHECK
+    if req_enabled:
+        req_chs = cfg.get("request_channels") or []
         need_req = False
-        for ch in cfg.get("request_channels", []):
-            cid = ch.get("chat_id")
-            link = ch.get("link") or UPDATE_CHANNEL_URL
-            if req_col.find_one({"user_id": user_id, "chat_id": cid}) is None:
+        for ch in req_chs:
+            raw_cid = ch.get("chat_id")
+            link = (ch.get("link") or "").strip()
+            if raw_cid is None or not link:
+                continue
+            cid = int(raw_cid)
+            already_req = req_col.find_one({"user_id": uid, "chat_id": cid}) is not None
+            if not already_req:
                 need_req = True
                 buttons.append([InlineKeyboardButton("📩 Request Channel", url=link)])
-        if need_req:
-            messages.append(cfg.get("request_msg") or DEFAULT_SETTINGS["request_msg"])
 
-    if cfg.get("join_enabled"):
+        if need_req:
+            messages.append((cfg.get("request_msg") or "").strip() or DEFAULT_SETTINGS["request_msg"])
+
+    # 2. JOIN CHECK
+    if join_enabled:
+        join_chs = cfg.get("join_channels") or []
         need_join = False
-        for ch in cfg.get("join_channels", []):
-            cid = ch.get("chat_id")
-            link = ch.get("link") or MAIN_CHANNEL_URL
+        for ch in join_chs:
+            raw_cid = ch.get("chat_id")
+            link = (ch.get("link") or "").strip()
+            if raw_cid is None or not link:
+                continue
+            cid = int(raw_cid)
             joined = False
             try:
-                member = await client.get_chat_member(cid, user_id)
+                member = await client.get_chat_member(cid, uid)
                 if member.status in {
                     ChatMemberStatus.OWNER,
                     ChatMemberStatus.ADMINISTRATOR,
@@ -326,13 +359,15 @@ async def check_request_and_join_access(client, user_id: int, retry_url: str):
             except UserNotParticipant:
                 joined = False
             except Exception as e:
-                print(f"Join check error ({cid}): {e}", flush=True)
+                print(f"[JOIN CHECK ERROR] chat={cid}, user={uid}: {e}", flush=True)
                 joined = False
+
             if not joined:
                 need_join = True
                 buttons.append([InlineKeyboardButton("➕ Join Channel", url=link)])
+
         if need_join:
-            messages.append(cfg.get("join_msg") or DEFAULT_SETTINGS["join_msg"])
+            messages.append((cfg.get("join_msg") or "").strip() or DEFAULT_SETTINGS["join_msg"])
 
     if not buttons:
         return True, "", []
@@ -400,7 +435,7 @@ async def settings_cb(client, cq):
         return
 
     if data == "st_btn_view":
-        await cq.answer()
+        await cq.answer("നിലവിലുള്ള ബട്ടണുകൾ")
         await cq.message.edit_text(start_buttons_text(cfg), reply_markup=start_buttons_kb(cfg))
         return
 
@@ -416,7 +451,10 @@ async def settings_cb(client, cq):
         btns = list(cfg.get("start_buttons", []))
         if 0 <= idx < len(btns):
             btns.pop(idx)
-            save_settings({"start_buttons": btns, "use_default_start_buttons": False if btns else cfg.get("use_default_start_buttons", True)})
+            save_settings({
+                "start_buttons": btns,
+                "use_default_start_buttons": False if btns else cfg.get("use_default_start_buttons", True),
+            })
         updated = get_settings()
         await cq.answer("Removed")
         await cq.message.edit_text(start_buttons_text(updated), reply_markup=start_buttons_kb(updated))
@@ -522,6 +560,21 @@ async def settings_cb(client, cq):
         )
         return
 
+    # Get File Message & Button edit
+    if data == "st_get_msg":
+        ADMIN_STATES[uid] = {"step": "set_get_msg", "data": {}}
+        await cq.message.edit_text(
+            f"✏️ **നിലവിലുള്ള Get File Msg:**\n{cfg.get('get_file_msg')}\n\nപുതിയ Get File മെസ്സേജ് അയക്കൂ (`{{file_name}}` ഉപയോഗിക്കാം, അല്ലെങ്കിൽ `/cancel`):"
+        )
+        return
+
+    if data == "st_get_btn":
+        ADMIN_STATES[uid] = {"step": "set_get_btn", "data": {}}
+        await cq.message.edit_text(
+            f"🔘 **നിലവിലുള്ള Get File Button:** `{cfg.get('get_file_btn')}`\n\nപുതിയ ബട്ടൺ പേര് അയക്കൂ (അല്ലെങ്കിൽ `/cancel`):"
+        )
+        return
+
 
 # ---------------- DB FILE INDEXER ----------------
 @file_bot.on_message(filters.chat(DB_CHANNEL_ID) & (filters.document | filters.video | filters.audio))
@@ -616,6 +669,20 @@ async def group_or_admin_text(client, message):
             ADMIN_STATES.pop(uid, None)
             updated = get_settings()
             await message.reply_text("✅ Join Msg അപ്ഡേറ്റ് ചെയ്തു!", reply_markup=join_menu_kb(updated))
+            return
+
+        if step == "set_get_msg":
+            save_settings({"get_file_msg": text})
+            ADMIN_STATES.pop(uid, None)
+            updated = get_settings()
+            await message.reply_text("✅ Get File Msg അപ്ഡേറ്റ് ചെയ്തു!", reply_markup=main_settings_kb(updated))
+            return
+
+        if step == "set_get_btn":
+            save_settings({"get_file_btn": text})
+            ADMIN_STATES.pop(uid, None)
+            updated = get_settings()
+            await message.reply_text("✅ Get File Button അപ്ഡേറ്റ് ചെയ്തു!", reply_markup=main_settings_kb(updated))
             return
 
         if step == "req_link":
@@ -764,6 +831,39 @@ async def file_bot_start(client, message):
     ok, msg, btns = await check_request_and_join_access(main_bot, message.from_user.id, retry_url)
     if not ok:
         await message.reply_text(msg, reply_markup=InlineKeyboardMarkup(btns))
+        return
+
+    cfg = get_settings()
+    file_title = doc.get("file_name") or doc.get("title") or "File"
+    raw_get_msg = cfg.get("get_file_msg") or DEFAULT_SETTINGS["get_file_msg"]
+    try:
+        get_msg_text = raw_get_msg.format(file_name=file_title)
+    except Exception:
+        get_msg_text = f"{raw_get_msg}\n\n**{file_title}**"
+
+    get_btn_label = cfg.get("get_file_btn") or DEFAULT_SETTINGS["get_file_btn"]
+    dl_url = f"https://t.me/{file_bot_user}?start=dl_{file_key}"
+    await message.reply_text(
+        get_msg_text,
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(get_btn_label, url=dl_url)]]),
+    )
+
+
+@file_bot.on_message(filters.private & filters.command("dl"))
+async def file_bot_dl_cmd(client, message):
+    pass
+
+
+# Note: dl_ payload handled inside file_bot_start below
+@file_bot.on_message(filters.private & filters.command("start"), group=1)
+async def file_bot_deliver_payload(client, message):
+    if len(message.command) < 2 or not message.command[1].startswith("dl_"):
+        return
+
+    file_key = message.command[1][len("dl_"):]
+    doc = files_col.find_one({"file_unique_id": file_key})
+    if not doc:
+        await message.reply_text("❌ ഈ ഫയൽ ഇപ്പോൾ ലഭ്യമല്ല.")
         return
 
     try:
