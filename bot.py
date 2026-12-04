@@ -1,7 +1,9 @@
 import asyncio
 import os
 import re
+import secrets
 import threading
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from pymongo import MongoClient
@@ -11,7 +13,7 @@ loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
 
 from pyrogram import Client, filters, idle
-from pyrogram.enums import ChatMemberStatus
+from pyrogram.enums import ChatMemberStatus, ChatType
 from pyrogram.errors import UserNotParticipant
 from pyrogram.types import (
     ChatJoinRequest,
@@ -33,7 +35,7 @@ API_HASH = required("API_HASH")
 
 MAIN_BOT_TOKEN = required("MAIN_BOT_TOKEN")
 FILE_BOT_TOKEN = required("FILE_BOT_TOKEN")
-FILE_BOT_USERNAME = required("FILE_BOT_USERNAME")
+FILE_BOT_USERNAME = required("FILE_BOT_USERNAME").lstrip("@")
 
 MONGO_URI = required("MONGO_URI")
 DB_NAME = os.getenv("DB_NAME", "FcsonicBotDB")
@@ -74,12 +76,19 @@ db = mongo_client[DB_NAME]
 files_col = db["files"]
 req_col = db["join_requests"]
 settings_col = db["bot_settings"]
+tokens_col = db["dl_tokens"]
 
 try:
     mongo_client.admin.command("ping")
     print("MongoDB connected successfully!", flush=True)
 except Exception as e:
     print("MongoDB connection error:", e, flush=True)
+
+try:
+    # Download token 1 manikkoor kazhinjaal thaniye delete aakum
+    tokens_col.create_index("created_at", expireAfterSeconds=3600)
+except Exception as e:
+    print("Token index error:", e, flush=True)
 
 
 DEFAULT_SETTINGS = {
@@ -155,10 +164,10 @@ _cached_main_username = None
 ADMIN_STATES = {}
 
 
-async def get_main_bot_username(client) -> str:
+async def get_main_bot_username() -> str:
     global _cached_main_username
     if not _cached_main_username:
-        me = await client.get_me()
+        me = await main_bot.get_me()
         _cached_main_username = me.username
     return _cached_main_username
 
@@ -306,9 +315,30 @@ async def handle_join_request(client, join_request: ChatJoinRequest):
     )
 
 
-async def check_request_and_join_access(client, user_id: int, retry_url: str):
+async def is_channel_member(cid: int, uid: int) -> bool:
+    """Main bot vazhi user channel-il member aano ennu nokkunnu."""
+    try:
+        member = await main_bot.get_chat_member(cid, uid)
+    except UserNotParticipant:
+        return False
+    except Exception as e:
+        print(f"[MEMBER CHECK ERROR] chat={cid}, user={uid}: {e}", flush=True)
+        return False
+
+    if member.status in {
+        ChatMemberStatus.OWNER,
+        ChatMemberStatus.ADMINISTRATOR,
+        ChatMemberStatus.MEMBER,
+    }:
+        return True
+    if member.status == ChatMemberStatus.RESTRICTED:
+        return bool(getattr(member, "is_member", False))
+    return False
+
+
+async def check_request_and_join_access(user_id: int, file_key: str):
     """
-    Request-ഉം Join-ഉം പൂർണ്ണമായും വെവ്വേറെ ചെക്ക് ചെയ്യുന്നു.
+    Request-ഉം Join-ഉം വെവ്വേറെ ചെക്ക് ചെയ്യുന്നു (main bot vazhi).
     Returns: (is_allowed, prompt_message, buttons_rows)
     """
     cfg = get_settings()
@@ -316,64 +346,73 @@ async def check_request_and_join_access(client, user_id: int, retry_url: str):
     buttons = []
     messages = []
 
-    req_enabled = bool(cfg.get("request_enabled"))
-    join_enabled = bool(cfg.get("join_enabled"))
-
     # 1. JOIN REQUEST CHECK
-    if req_enabled:
-        req_chs = cfg.get("request_channels") or []
+    if cfg.get("request_enabled"):
         need_req = False
-        for ch in req_chs:
+        for ch in cfg.get("request_channels") or []:
             raw_cid = ch.get("chat_id")
             link = (ch.get("link") or "").strip()
             if raw_cid is None or not link:
                 continue
             cid = int(raw_cid)
-            already_req = req_col.find_one({"user_id": uid, "chat_id": cid}) is not None
-            if not already_req:
+            ok = req_col.find_one({"user_id": uid, "chat_id": cid}) is not None
+            if not ok:
+                # Request DB-il illenkilum (approve aayi) member aanenkil OK
+                ok = await is_channel_member(cid, uid)
+            if not ok:
                 need_req = True
                 buttons.append([InlineKeyboardButton("📩 Request Channel", url=link)])
-
         if need_req:
             messages.append((cfg.get("request_msg") or "").strip() or DEFAULT_SETTINGS["request_msg"])
 
     # 2. JOIN CHECK
-    if join_enabled:
-        join_chs = cfg.get("join_channels") or []
+    if cfg.get("join_enabled"):
         need_join = False
-        for ch in join_chs:
+        for ch in cfg.get("join_channels") or []:
             raw_cid = ch.get("chat_id")
             link = (ch.get("link") or "").strip()
             if raw_cid is None or not link:
                 continue
             cid = int(raw_cid)
-            joined = False
-            try:
-                member = await client.get_chat_member(cid, uid)
-                if member.status in {
-                    ChatMemberStatus.OWNER,
-                    ChatMemberStatus.ADMINISTRATOR,
-                    ChatMemberStatus.MEMBER,
-                }:
-                    joined = True
-            except UserNotParticipant:
-                joined = False
-            except Exception as e:
-                print(f"[JOIN CHECK ERROR] chat={cid}, user={uid}: {e}", flush=True)
-                joined = False
-
-            if not joined:
+            if not await is_channel_member(cid, uid):
                 need_join = True
                 buttons.append([InlineKeyboardButton("➕ Join Channel", url=link)])
-
         if need_join:
             messages.append((cfg.get("join_msg") or "").strip() or DEFAULT_SETTINGS["join_msg"])
 
     if not buttons:
         return True, "", []
 
-    buttons.append([InlineKeyboardButton("🔄 Try Again", url=retry_url)])
+    buttons.append([InlineKeyboardButton("🔄 Try Again", callback_data=f"retry:{file_key}")])
     return False, "\n\n".join(messages), buttons
+
+
+def create_dl_token(user_id: int, file_key: str) -> str:
+    token = secrets.token_urlsafe(9)
+    tokens_col.insert_one({
+        "_id": token,
+        "user_id": int(user_id),
+        "file_key": file_key,
+        "created_at": datetime.now(timezone.utc),
+    })
+    return token
+
+
+def get_file_screen(user_id: int, doc: dict):
+    """Verification kazhinjaal kaanikkunna Get File msg + button."""
+    cfg = get_settings()
+    file_title = doc.get("file_name") or doc.get("title") or "File"
+    raw_msg = cfg.get("get_file_msg") or DEFAULT_SETTINGS["get_file_msg"]
+    if "{file_name}" in raw_msg:
+        text = raw_msg.replace("{file_name}", file_title)
+    else:
+        text = f"{raw_msg}\n\n**{file_title}**"
+
+    token = create_dl_token(user_id, doc["file_unique_id"])
+    btn_label = cfg.get("get_file_btn") or DEFAULT_SETTINGS["get_file_btn"]
+    dl_url = f"https://t.me/{FILE_BOT_USERNAME}?start=dl_{token}"
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton(btn_label, url=dl_url)]])
+    return text, markup
 
 
 # ---------------- /SETTINGS & CALLBACKS ----------------
@@ -436,7 +475,10 @@ async def settings_cb(client, cq):
 
     if data == "st_btn_view":
         await cq.answer("നിലവിലുള്ള ബട്ടണുകൾ")
-        await cq.message.edit_text(start_buttons_text(cfg), reply_markup=start_buttons_kb(cfg))
+        try:
+            await cq.message.edit_text(start_buttons_text(cfg), reply_markup=start_buttons_kb(cfg))
+        except Exception:
+            pass
         return
 
     if data == "st_btn_default":
@@ -576,6 +618,34 @@ async def settings_cb(client, cq):
         return
 
 
+# ---------------- TRY AGAIN (main bot DM) ----------------
+@main_bot.on_callback_query(filters.regex(r"^retry:"))
+async def retry_cb(client, cq):
+    if not cq.from_user:
+        return
+    file_key = cq.data.split(":", 1)[1]
+    doc = files_col.find_one({"file_unique_id": file_key})
+    if not doc:
+        await cq.answer("❌ ഈ ഫയൽ ഇപ്പോൾ ലഭ്യമല്ല.", show_alert=True)
+        return
+
+    ok, msg, btns = await check_request_and_join_access(cq.from_user.id, file_key)
+    if not ok:
+        await cq.answer("⚠️ ഇതുവരെ Request/Join ചെയ്തിട്ടില്ല! ചെയ്തിട്ട് വീണ്ടും Try Again ഞെക്കൂ.", show_alert=True)
+        try:
+            await cq.message.edit_text(msg, reply_markup=InlineKeyboardMarkup(btns))
+        except Exception:
+            pass
+        return
+
+    text, markup = get_file_screen(cq.from_user.id, doc)
+    await cq.answer("✅ Verified!")
+    try:
+        await cq.message.edit_text(text, reply_markup=markup)
+    except Exception:
+        await cq.message.reply_text(text, reply_markup=markup)
+
+
 # ---------------- DB FILE INDEXER ----------------
 @file_bot.on_message(filters.chat(DB_CHANNEL_ID) & (filters.document | filters.video | filters.audio))
 async def index_channel_file(client, message):
@@ -608,7 +678,7 @@ async def group_or_admin_text(client, message):
     text = message.text.strip()
 
     # Admin step handling in private chat
-    if message.chat.type.name == "PRIVATE" and uid in ADMIN_IDS and uid in ADMIN_STATES:
+    if message.chat.type == ChatType.PRIVATE and uid in ADMIN_IDS and uid in ADMIN_STATES:
         if text == "/cancel":
             ADMIN_STATES.pop(uid, None)
             cfg = get_settings()
@@ -739,20 +809,21 @@ async def group_or_admin_text(client, message):
     )
 
     if not results:
-        if message.chat.type.name == "PRIVATE":
+        if message.chat.type == ChatType.PRIVATE:
             await message.reply_text("😕 ഫയൽ കിട്ടിയില്ല. സ്പെല്ലിംഗ് ഒന്ന് ചെക്ക് ചെയ്യൂ.")
         return
 
-    file_bot_user = FILE_BOT_USERNAME.lstrip("@")
+    main_user = await get_main_bot_username()
     style = cfg.get("mb_style", "bracket_mb")
     buttons = []
     for f in results:
         size = format_file_size(f.get("file_size"), style)
         label = f"{size} {f.get('title', 'File')}"[:60]
+        # Result click cheythaal MAIN BOT DM-ilekku pokum
         buttons.append([
             InlineKeyboardButton(
                 label,
-                url=f"https://t.me/{file_bot_user}?start=file_{f['file_unique_id']}",
+                url=f"https://t.me/{main_user}?start=file_{f['file_unique_id']}",
             )
         ])
 
@@ -787,13 +858,12 @@ def default_start_rows(bot_username: str):
     ]
 
 
-@main_bot.on_message(filters.command(["start", "help"]))
-async def start_cmd(client, message):
+async def send_start_message(message):
     cfg = get_settings()
     name = message.from_user.first_name if message.from_user else "there"
     text = (cfg.get("start_text") or DEFAULT_SETTINGS["start_text"]).replace("{user_name}", name)
 
-    username = await get_main_bot_username(client)
+    username = await get_main_bot_username()
     rows = []
     if cfg.get("use_default_start_buttons", True):
         rows.extend(default_start_rows(username))
@@ -811,57 +881,52 @@ async def start_cmd(client, message):
     await message.reply_text(text, reply_markup=markup)
 
 
-# ---------------- FILE BOT /START (file ayakkunnu) ----------------
+@main_bot.on_message(filters.command(["start", "help"]))
+async def start_cmd(client, message):
+    arg = message.command[1] if len(message.command) > 1 else ""
+
+    # Search result click -> main bot DM-il Request/Join check + Get File
+    if arg.startswith("file_") and message.chat.type == ChatType.PRIVATE and message.from_user:
+        file_key = arg[len("file_"):]
+        doc = files_col.find_one({"file_unique_id": file_key})
+        if not doc:
+            await message.reply_text("❌ ഈ ഫയൽ ഇപ്പോൾ ലഭ്യമല്ല.")
+            return
+
+        ok, msg, btns = await check_request_and_join_access(message.from_user.id, file_key)
+        if not ok:
+            await message.reply_text(msg, reply_markup=InlineKeyboardMarkup(btns))
+            return
+
+        text, markup = get_file_screen(message.from_user.id, doc)
+        await message.reply_text(text, reply_markup=markup)
+        return
+
+    await send_start_message(message)
+
+
+# ---------------- FILE BOT /START (file mathram ayakkunnu) ----------------
 @file_bot.on_message(filters.private & filters.command("start"))
 async def file_bot_start(client, message):
-    if len(message.command) < 2 or not message.command[1].startswith("file_"):
-        await message.reply_text("👋 ഫയൽ കിട്ടാൻ Main Bot-ൽ അല്ലെങ്കിൽ ഗ്രൂപ്പിൽ ഫയലിന്റെ പേര് സെർച്ച് ചെയ്യൂ.")
+    arg = message.command[1] if len(message.command) > 1 else ""
+    main_user = await get_main_bot_username()
+
+    # Normal /start (link illathe)
+    if not arg.startswith("dl_"):
+        await message.reply_text(
+            f"👋 ഫയൽ കിട്ടാൻ @{main_user} ൽ അല്ലെങ്കിൽ ഗ്രൂപ്പിൽ ഫയലിന്റെ പേര് സെർച്ച് ചെയ്യൂ."
+        )
         return
 
-    file_key = message.command[1][len("file_"):]
-    doc = files_col.find_one({"file_unique_id": file_key})
-    if not doc:
-        await message.reply_text("❌ ഈ ഫയൽ ഇപ്പോൾ ലഭ്യമല്ല.")
+    token = arg[len("dl_"):]
+    tok = tokens_col.find_one({"_id": token})
+    if not tok or not message.from_user or tok.get("user_id") != message.from_user.id:
+        await message.reply_text(
+            f"⚠️ ഈ ലിങ്ക് കാലാവധി കഴിഞ്ഞു / നിങ്ങളുടേതല്ല. @{main_user} ൽ നിന്ന് വീണ്ടും എടുക്കൂ."
+        )
         return
 
-    file_bot_user = FILE_BOT_USERNAME.lstrip("@")
-    retry_url = f"https://t.me/{file_bot_user}?start={message.command[1]}"
-
-    # Join/Request check main_bot vazhi (main bot channel-il admin aayirikkanam)
-    ok, msg, btns = await check_request_and_join_access(main_bot, message.from_user.id, retry_url)
-    if not ok:
-        await message.reply_text(msg, reply_markup=InlineKeyboardMarkup(btns))
-        return
-
-    cfg = get_settings()
-    file_title = doc.get("file_name") or doc.get("title") or "File"
-    raw_get_msg = cfg.get("get_file_msg") or DEFAULT_SETTINGS["get_file_msg"]
-    try:
-        get_msg_text = raw_get_msg.format(file_name=file_title)
-    except Exception:
-        get_msg_text = f"{raw_get_msg}\n\n**{file_title}**"
-
-    get_btn_label = cfg.get("get_file_btn") or DEFAULT_SETTINGS["get_file_btn"]
-    dl_url = f"https://t.me/{file_bot_user}?start=dl_{file_key}"
-    await message.reply_text(
-        get_msg_text,
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(get_btn_label, url=dl_url)]]),
-    )
-
-
-@file_bot.on_message(filters.private & filters.command("dl"))
-async def file_bot_dl_cmd(client, message):
-    pass
-
-
-# Note: dl_ payload handled inside file_bot_start below
-@file_bot.on_message(filters.private & filters.command("start"), group=1)
-async def file_bot_deliver_payload(client, message):
-    if len(message.command) < 2 or not message.command[1].startswith("dl_"):
-        return
-
-    file_key = message.command[1][len("dl_"):]
-    doc = files_col.find_one({"file_unique_id": file_key})
+    doc = files_col.find_one({"file_unique_id": tok["file_key"]})
     if not doc:
         await message.reply_text("❌ ഈ ഫയൽ ഇപ്പോൾ ലഭ്യമല്ല.")
         return
@@ -881,11 +946,29 @@ async def file_bot_deliver_payload(client, message):
             await message.reply_text("⚠️ ഫയൽ അയക്കാൻ പറ്റിയില്ല. കുറച്ച് കഴിഞ്ഞ് ശ്രമിക്കൂ.")
 
 
+# ---------------- STARTUP CHANNEL CHECK ----------------
+async def warmup_channels():
+    """Main bot-nu ella Request/Join channel-um access undo ennu log-il kaanikkum."""
+    cfg = get_settings()
+    chs = (cfg.get("request_channels") or []) + (cfg.get("join_channels") or [])
+    for ch in chs:
+        cid = ch.get("chat_id")
+        if cid is None:
+            continue
+        try:
+            chat = await main_bot.get_chat(int(cid))
+            print(f"[CHANNEL OK] {cid} -> {chat.title}", flush=True)
+        except Exception as e:
+            print(f"[CHANNEL ERROR] {cid}: {e}  (Main bot-ne ee channel-il ADMIN aakkuka)", flush=True)
+
+
 # ---------------- RUN ----------------
 async def main():
     start_health_server()
     await main_bot.start()
     await file_bot.start()
+    await get_main_bot_username()
+    await warmup_channels()
     print("Both bots started!", flush=True)
     await idle()
     await main_bot.stop()
