@@ -80,6 +80,7 @@ settings_col = db["bot_settings"]
 tokens_col = db["dl_tokens"]
 del_col = db["auto_delete"]
 batch_col = db["batches"]
+search_pages_col = db["search_pages"]
 
 try:
     mongo_client.admin.command("ping")
@@ -90,6 +91,7 @@ except Exception as e:
 try:
     tokens_col.create_index("created_at", expireAfterSeconds=3600)
     del_col.create_index("delete_at")
+    search_pages_col.create_index("created_at", expireAfterSeconds=3600)
 except Exception as e:
     print("Index error:", e, flush=True)
 
@@ -108,6 +110,9 @@ DEFAULT_SETTINGS = {
     "search_header": "🔎 **{query}** — {count} result(s)",
     "search_btn": "[{size}] {name}",
     "search_limit": 10,
+    "next_page_btn": "➡️ Next Page",
+    "prev_page_btn": "⬅️ Previous Page",
+    "movie_not_found_msg": "😕 ഫയൽ കിട്ടിയില്ല. സ്പെല്ലിംഗ് ഒന്ന് ചെക്ക് ചെയ്യൂ.",
     # Request
     "request_enabled": bool(DEFAULT_REQ_CHANNEL_ID),
     "request_channels": (
@@ -141,6 +146,9 @@ TEXT_FIELDS = {
     "start_text": ("Start Msg", "main", "`{user_name}` = user-inte peru.\n"),
     "search_header": ("Search List Msg", "search", "`{query}` = search cheytha vaakku, `{count}` = ennam.\n"),
     "search_btn": ("Search List Button", "search", "`{size}` = file size, `{name}` = file name.\n"),
+    "next_page_btn": ("Next Page Button", "search", ""),
+    "prev_page_btn": ("Previous Page Button", "search", ""),
+    "movie_not_found_msg": ("Movie Not Found Msg", "search", ""),
     "request_msg": ("Request Msg", "req", ""),
     "req_btn_text": ("Request Button", "req", ""),
     "join_msg": ("Join Msg", "join", ""),
@@ -157,7 +165,6 @@ NUM_FIELDS = {
     "file_del_min": ("File Auto Delete", "ad", 0, 1440, True),
     "search_del_min": ("Search List Auto Delete", "search", 0, 1440, True),
     "get_del_min": ("Get File Msg Auto Delete", "get", 0, 1440, True),
-    "search_limit": ("Search Results Count", "search", 1, 50, False),
 }
 
 
@@ -332,7 +339,10 @@ def search_text(cfg: dict) -> str:
         "🔎 **Search List Settings**\n\n"
         f"💬 **List Msg:** {cfg.get('search_header')}\n"
         f"🔘 **Button Format:** `{cfg.get('search_btn')}`\n"
-        f"🔢 **Results:** `{as_int(cfg.get('search_limit'), 10)}`\n"
+        f"🔢 **Results Per Page:** `10`\n"
+        f"➡️ **Next Button:** `{cfg.get('next_page_btn')}`\n"
+        f"⬅️ **Previous Button:** `{cfg.get('prev_page_btn')}`\n"
+        f"😕 **Not Found Msg:** {cfg.get('movie_not_found_msg')}\n"
         f"⏱️ **Auto Delete:** `{mins(cfg.get('search_del_min'))}`"
     )
 
@@ -344,9 +354,11 @@ def search_kb(cfg: dict) -> InlineKeyboardMarkup:
             InlineKeyboardButton("🔘 Button Format", callback_data="st_edit:search_btn"),
         ],
         [
-            InlineKeyboardButton(f"🔢 Results: {as_int(cfg.get('search_limit'), 10)}", callback_data="st_num:search_limit"),
-            InlineKeyboardButton(f"⏱️ Delete: {mins(cfg.get('search_del_min'))}", callback_data="st_num:search_del_min"),
+            InlineKeyboardButton("➡️ Next Button", callback_data="st_edit:next_page_btn"),
+            InlineKeyboardButton("⬅️ Previous Button", callback_data="st_edit:prev_page_btn"),
         ],
+        [InlineKeyboardButton("😕 Not Found Msg", callback_data="st_edit:movie_not_found_msg")],
+        [InlineKeyboardButton(f"⏱️ Delete: {mins(cfg.get('search_del_min'))}", callback_data="st_num:search_del_min")],
         [InlineKeyboardButton("⬅️ Back", callback_data="st_back")],
     ])
 
@@ -509,6 +521,107 @@ def batch_kb() -> InlineKeyboardMarkup:
     ]])
 
 
+PAGE_SIZE = 10
+
+
+def make_page_markup(token: str, page: int, total: int, cfg: dict):
+    rows = []
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(
+            (cfg.get("prev_page_btn") or DEFAULT_SETTINGS["prev_page_btn"])[:64],
+            callback_data=f"page:{token}:{page - 1}",
+        ))
+    if (page + 1) * PAGE_SIZE < total:
+        nav.append(InlineKeyboardButton(
+            (cfg.get("next_page_btn") or DEFAULT_SETTINGS["next_page_btn"])[:64],
+            callback_data=f"page:{token}:{page + 1}",
+        ))
+    if nav:
+        rows.append(nav)
+    return InlineKeyboardMarkup(rows) if rows else None
+
+
+def make_file_rows(items, main_user: str, cfg: dict):
+    btn_tpl = cfg.get("search_btn") or DEFAULT_SETTINGS["search_btn"]
+    rows = []
+    for item in items:
+        file_uid = item.get("file_unique_id")
+        if not file_uid:
+            continue
+        name = item.get("title") or item.get("file_name") or "File"
+        label = btn_tpl.replace("{size}", human_size(item.get("file_size"))).replace("{name}", name)
+        rows.append([InlineKeyboardButton(
+            label[:64], url=f"https://t.me/{main_user}?start=file_{file_uid}"
+        )])
+    return rows
+
+
+async def create_listing_session(owner_id: int, chat_id: int, kind: str, query: str = "", batch_key: str = "") -> str:
+    token = secrets.token_urlsafe(6)
+    search_pages_col.insert_one({
+        "_id": token,
+        "owner_id": int(owner_id),
+        "chat_id": int(chat_id),
+        "kind": kind,
+        "query": query,
+        "batch_key": batch_key,
+        "page": 0,
+        "created_at": datetime.now(timezone.utc),
+    })
+    return token
+
+
+async def render_listing_page(token: str, page: int, main_user: str):
+    session = search_pages_col.find_one({"_id": token})
+    if not session:
+        return None, None, 0
+    cfg = get_settings()
+    page = max(0, int(page))
+    if session.get("kind") == "batch":
+        batch = batch_col.find_one({"_id": session.get("batch_key")})
+        all_items = (batch or {}).get("items") or []
+        total = len(all_items)
+        query_label = (batch or {}).get("title") or "Batch Link"
+    else:
+        words = [re.escape(w) for w in (session.get("query") or "").split() if w]
+        pattern = ".*".join(words)
+        query_filter = {"title": {"$regex": pattern, "$options": "i"}}
+        total = files_col.count_documents(query_filter)
+        query_label = session.get("query") or "Search"
+
+    max_page = max(0, (total - 1) // PAGE_SIZE)
+    page = min(page, max_page)
+    if page != int(session.get("page", 0)):
+        search_pages_col.update_one({"_id": token}, {"$set": {"page": page}})
+
+    if session.get("kind") == "batch":
+        page_items = all_items[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+        enriched = []
+        for item in page_items:
+            file_uid = item.get("file_unique_id")
+            indexed = None
+            if not file_uid:
+                indexed = files_col.find_one({"chat_id": item.get("chat_id"), "msg_id": item.get("msg_id")})
+                file_uid = (indexed or {}).get("file_unique_id")
+            if file_uid:
+                doc = files_col.find_one({"file_unique_id": file_uid}) or indexed or {}
+                enriched.append({**item, **doc, "file_unique_id": file_uid})
+    else:
+        enriched = list(files_col.find(query_filter).sort("title", 1).skip(page * PAGE_SIZE).limit(PAGE_SIZE))
+    rows = make_file_rows(enriched, main_user, cfg)
+    if not rows:
+        return None, None, total
+    header = (cfg.get("search_header") or DEFAULT_SETTINGS["search_header"])
+    header = header.replace("{query}", str(query_label)).replace("{count}", str(total))
+    header += f"\n\n📄 Page {page + 1}/{max_page + 1}"
+    markup_rows = list(rows)
+    nav_markup = make_page_markup(token, page, total, cfg)
+    if nav_markup:
+        markup_rows.extend(nav_markup.inline_keyboard)
+    return header, InlineKeyboardMarkup(markup_rows), total
+
+
 def menu_view(name: str, cfg: dict):
     views = {
         "search": (search_text, search_kb),
@@ -645,7 +758,8 @@ async def gate_view(user_id: int, kind: str, key: str):
     """Returns (status, text, markup). status = ok / blocked / missing"""
     target = resolve_target(kind, key)
     if not target:
-        return "missing", "❌ ഈ ഫയൽ ഇപ്പോൾ ലഭ്യമല്ല.", None
+        cfg = get_settings()
+        return "missing", (cfg.get("movie_not_found_msg") or DEFAULT_SETTINGS["movie_not_found_msg"]), None
     ok, msg, btns = await check_access(user_id, kind, key)
     if not ok:
         return "blocked", msg, InlineKeyboardMarkup(btns)
@@ -868,6 +982,32 @@ async def settings_cb(client, cq):
 
 
 # ---------------- TRY AGAIN (main bot DM) ----------------
+@main_bot.on_callback_query(filters.regex(r"^page:"))
+async def page_navigation_cb(client, cq):
+    if not cq.from_user:
+        return
+    try:
+        _, token, raw_page = cq.data.split(":", 2)
+        page = int(raw_page)
+    except (ValueError, TypeError):
+        await cq.answer("ഈ പേജ് ലഭ്യമല്ല.", show_alert=True)
+        return
+    session = search_pages_col.find_one({"_id": token})
+    if not session or session.get("owner_id") != cq.from_user.id:
+        await cq.answer("ഈ പേജ് കാലാവധി കഴിഞ്ഞു. വീണ്ടും Search ചെയ്യൂ.", show_alert=True)
+        return
+    main_user = await get_main_bot_username()
+    page_text, markup, total = await render_listing_page(token, page, main_user)
+    if not page_text or not markup:
+        cfg = get_settings()
+        not_found = cfg.get("movie_not_found_msg") or DEFAULT_SETTINGS["movie_not_found_msg"]
+        await safe_edit(cq.message, not_found, None)
+        await cq.answer()
+        return
+    await safe_edit(cq.message, page_text, markup)
+    await cq.answer()
+
+
 @main_bot.on_callback_query(filters.regex(r"^retry:"))
 async def retry_cb(client, cq):
     if not cq.from_user:
@@ -1033,30 +1173,23 @@ async def group_or_admin_text(client, message):
         return
 
     cfg = get_settings()
-    limit = max(1, min(50, as_int(cfg.get("search_limit"), 10)))
     words = [re.escape(w) for w in text.split() if w]
     pattern = ".*".join(words)
-    results = list(files_col.find({"title": {"$regex": pattern, "$options": "i"}}).limit(limit))
+    query_filter = {"title": {"$regex": pattern, "$options": "i"}}
+    total = files_col.count_documents(query_filter)
 
-    if not results:
-        if message.chat.type == ChatType.PRIVATE:
-            sent = await message.reply_text("😕 ഫയൽ കിട്ടിയില്ല. സ്പെല്ലിംഗ് ഒന്ന് ചെക്ക് ചെയ്യൂ.")
-            schedule_delete("main", sent.chat.id, [sent.id], cfg.get("search_del_min"))
+    if not total:
+        not_found = cfg.get("movie_not_found_msg") or DEFAULT_SETTINGS["movie_not_found_msg"]
+        sent = await message.reply_text(not_found)
+        schedule_delete("main", sent.chat.id, [sent.id], cfg.get("search_del_min"))
         return
 
+    token = await create_listing_session(uid, message.chat.id, "search", query=text)
     main_user = await get_main_bot_username()
-    btn_tpl = cfg.get("search_btn") or DEFAULT_SETTINGS["search_btn"]
-    buttons = []
-    for f in results:
-        label = btn_tpl.replace("{size}", human_size(f.get("file_size"))).replace("{name}", f.get("title") or "File")
-        buttons.append([
-            InlineKeyboardButton(label[:64], url=f"https://t.me/{main_user}?start=file_{f['file_unique_id']}")
-        ])
-
-    header = (cfg.get("search_header") or DEFAULT_SETTINGS["search_header"])
-    header = header.replace("{query}", text).replace("{count}", str(len(results)))
-
-    sent = await message.reply_text(header, reply_markup=InlineKeyboardMarkup(buttons), quote=True)
+    page_text, markup, _ = await render_listing_page(token, 0, main_user)
+    if not page_text or not markup:
+        return
+    sent = await message.reply_text(page_text, reply_markup=markup, quote=True)
     schedule_delete("main", sent.chat.id, [sent.id], cfg.get("search_del_min"))
 
 
@@ -1094,7 +1227,7 @@ async def admin_batch_file(client, message):
         await message.reply_text(f"❌ DB Channel-ലേക്ക് കോപ്പി ആയില്ല: `{e}`\nMain bot-നെ DB Channel-ൽ **Admin** ആക്കുക.")
         return
 
-    item = {"chat_id": DB_CHANNEL_ID, "msg_id": copied.id, "file_name": file_name}
+    item = {"chat_id": DB_CHANNEL_ID, "msg_id": copied.id, "file_name": file_name, "file_unique_id": media.file_unique_id}
     state["data"].setdefault("items", []).append(item)
 
     # Search-ilum kittaan index cheyyunnu
@@ -1153,10 +1286,27 @@ async def send_start_message(message):
 async def start_cmd(client, message):
     arg = message.command[1] if len(message.command) > 1 else ""
 
-    if message.chat.type == ChatType.PRIVATE and message.from_user and arg.startswith(("file_", "batch_")):
-        kind = "f" if arg.startswith("file_") else "b"
+    if message.chat.type == ChatType.PRIVATE and message.from_user and arg.startswith("batch_"):
+        batch_key = arg.split("_", 1)[1]
+        batch = batch_col.find_one({"_id": batch_key})
+        if not batch or not batch.get("items"):
+            cfg = get_settings()
+            await message.reply_text(cfg.get("movie_not_found_msg") or DEFAULT_SETTINGS["movie_not_found_msg"])
+            return
+        token = await create_listing_session(message.from_user.id, message.chat.id, "batch", batch_key=batch_key)
+        main_user = await get_main_bot_username()
+        page_text, markup, total = await render_listing_page(token, 0, main_user)
+        if not page_text or not markup:
+            cfg = get_settings()
+            await message.reply_text(cfg.get("movie_not_found_msg") or DEFAULT_SETTINGS["movie_not_found_msg"])
+            return
+        sent = await message.reply_text(page_text, reply_markup=markup)
+        schedule_delete("main", sent.chat.id, [sent.id], get_settings().get("search_del_min"))
+        return
+
+    if message.chat.type == ChatType.PRIVATE and message.from_user and arg.startswith("file_"):
         key = arg.split("_", 1)[1]
-        status, text, markup = await gate_view(message.from_user.id, kind, key)
+        status, text, markup = await gate_view(message.from_user.id, "f", key)
         sent = await message.reply_text(text, reply_markup=markup)
         if status == "ok":
             schedule_delete("main", sent.chat.id, [sent.id], get_settings().get("get_del_min"))
