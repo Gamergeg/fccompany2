@@ -641,4 +641,156 @@ async def group_or_admin_text(client, message):
         if step == "join_link":
             payload["link"] = text
             state["step"] = "join_id"
-            await message.reply_text("🆔 ഇനി Join
+            await message.reply_text("🆔 ഇനി Join Channel-ന്റെ **Channel ID** (`-100...`) അയക്കൂ:")
+            return
+
+        if step == "join_id":
+            try:
+                cid = int(text)
+            except ValueError:
+                await message.reply_text("⚠️ ശരിയായ Channel ID (`-100...`) നമ്പർ ആയി അയക്കൂ.")
+                return
+            chs = list(cfg.get("join_channels", []))
+            chs.append({"link": payload["link"], "chat_id": cid})
+            save_settings({"join_channels": chs, "join_enabled": True})
+            ADMIN_STATES.pop(uid, None)
+            updated = get_settings()
+            await message.reply_text("✅ Join Channel ആഡ് ചെയ്തു!", reply_markup=join_menu_kb(updated))
+            return
+
+        return
+
+    # ---------- File search (group + private) ----------
+    if len(text) < 2 or text.startswith("/"):
+        return
+
+    cfg = get_settings()
+    words = [re.escape(w) for w in text.split() if w]
+    pattern = ".*".join(words)
+    results = list(
+        files_col.find({"title": {"$regex": pattern, "$options": "i"}}).limit(10)
+    )
+
+    if not results:
+        if message.chat.type.name == "PRIVATE":
+            await message.reply_text("😕 ഫയൽ കിട്ടിയില്ല. സ്പെല്ലിംഗ് ഒന്ന് ചെക്ക് ചെയ്യൂ.")
+        return
+
+    file_bot_user = FILE_BOT_USERNAME.lstrip("@")
+    style = cfg.get("mb_style", "bracket_mb")
+    buttons = []
+    for f in results:
+        size = format_file_size(f.get("file_size"), style)
+        label = f"{size} {f.get('title', 'File')}"[:60]
+        buttons.append([
+            InlineKeyboardButton(
+                label,
+                url=f"https://t.me/{file_bot_user}?start=file_{f['file_unique_id']}",
+            )
+        ])
+
+    await message.reply_text(
+        f"🔎 **{text}** — {len(results)} result(s)",
+        reply_markup=InlineKeyboardMarkup(buttons),
+        quote=True,
+    )
+
+
+# ---------------- ADMIN START PHOTO INPUT ----------------
+@main_bot.on_message(filters.private & filters.photo)
+async def admin_photo_input(client, message):
+    uid = message.from_user.id if message.from_user else 0
+    state = ADMIN_STATES.get(uid)
+    if uid not in ADMIN_IDS or not state or state.get("step") != "set_start_photo":
+        return
+    save_settings({"start_photo": message.photo.file_id})
+    ADMIN_STATES.pop(uid, None)
+    updated = get_settings()
+    await message.reply_text("✅ Start Photo അപ്ഡേറ്റ് ചെയ്തു!", reply_markup=main_settings_kb(updated))
+
+
+# ---------------- MAIN BOT /START ----------------
+def default_start_rows(bot_username: str):
+    return [
+        [InlineKeyboardButton("➕ Add Me To Your Group", url=f"https://t.me/{bot_username}?startgroup=true")],
+        [
+            InlineKeyboardButton("📢 Main Channel", url=MAIN_CHANNEL_URL),
+            InlineKeyboardButton("🔔 Updates", url=UPDATE_CHANNEL_URL),
+        ],
+    ]
+
+
+@main_bot.on_message(filters.command(["start", "help"]))
+async def start_cmd(client, message):
+    cfg = get_settings()
+    name = message.from_user.first_name if message.from_user else "there"
+    text = (cfg.get("start_text") or DEFAULT_SETTINGS["start_text"]).replace("{user_name}", name)
+
+    username = await get_main_bot_username(client)
+    rows = []
+    if cfg.get("use_default_start_buttons", True):
+        rows.extend(default_start_rows(username))
+    for b in cfg.get("start_buttons", []):
+        rows.append([InlineKeyboardButton(b.get("text", "Link"), url=b.get("url"))])
+    markup = InlineKeyboardMarkup(rows) if rows else None
+
+    photo = cfg.get("start_photo")
+    if photo:
+        try:
+            await message.reply_photo(photo, caption=text, reply_markup=markup)
+            return
+        except Exception as e:
+            print(f"Start photo error: {e}", flush=True)
+    await message.reply_text(text, reply_markup=markup)
+
+
+# ---------------- FILE BOT /START (file ayakkunnu) ----------------
+@file_bot.on_message(filters.private & filters.command("start"))
+async def file_bot_start(client, message):
+    if len(message.command) < 2 or not message.command[1].startswith("file_"):
+        await message.reply_text("👋 ഫയൽ കിട്ടാൻ Main Bot-ൽ അല്ലെങ്കിൽ ഗ്രൂപ്പിൽ ഫയലിന്റെ പേര് സെർച്ച് ചെയ്യൂ.")
+        return
+
+    file_key = message.command[1][len("file_"):]
+    doc = files_col.find_one({"file_unique_id": file_key})
+    if not doc:
+        await message.reply_text("❌ ഈ ഫയൽ ഇപ്പോൾ ലഭ്യമല്ല.")
+        return
+
+    file_bot_user = FILE_BOT_USERNAME.lstrip("@")
+    retry_url = f"https://t.me/{file_bot_user}?start={message.command[1]}"
+
+    # Join/Request check main_bot vazhi (main bot channel-il admin aayirikkanam)
+    ok, msg, btns = await check_request_and_join_access(main_bot, message.from_user.id, retry_url)
+    if not ok:
+        await message.reply_text(msg, reply_markup=InlineKeyboardMarkup(btns))
+        return
+
+    try:
+        await client.send_cached_media(
+            chat_id=message.chat.id,
+            file_id=doc["file_id"],
+            caption=f"**{doc.get('file_name', '')}**",
+        )
+    except Exception as e:
+        print(f"Send file error: {e}", flush=True)
+        try:
+            await client.copy_message(message.chat.id, doc["chat_id"], doc["msg_id"])
+        except Exception as e2:
+            print(f"Copy file error: {e2}", flush=True)
+            await message.reply_text("⚠️ ഫയൽ അയക്കാൻ പറ്റിയില്ല. കുറച്ച് കഴിഞ്ഞ് ശ്രമിക്കൂ.")
+
+
+# ---------------- RUN ----------------
+async def main():
+    start_health_server()
+    await main_bot.start()
+    await file_bot.start()
+    print("Both bots started!", flush=True)
+    await idle()
+    await main_bot.stop()
+    await file_bot.stop()
+
+
+if __name__ == "__main__":
+    loop.run_until_complete(main())
