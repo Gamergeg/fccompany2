@@ -102,9 +102,15 @@ DEFAULT_SETTINGS = {
         if DEFAULT_REQ_CHANNEL_ID
         else []
     ),
+    "request_msg": (
+        "⚠️ File ലഭിക്കാൻ താഴെ കാണുന്ന ചാനലിൽ **Join Request** അയക്കുക, എന്നിട്ട് **Try Again** ക്ലിക്ക് ചെയ്യുക."
+    ),
     # Join section (separate from Request)
     "join_enabled": False,
     "join_channels": [],  # [{"link": "https://t.me/...", "chat_id": -100...}]
+    "join_msg": (
+        "⚠️ File ലഭിക്കാൻ താഴെ കാണുന്ന ചാനലിൽ **Join** ചെയ്യുക, എന്നിട്ട് **Try Again** ക്ലിക്ക് ചെയ്യുക."
+    ),
 }
 
 
@@ -163,7 +169,37 @@ async def get_main_bot_username(client) -> str:
     return _cached_main_username
 
 
-# ---------------- SETTINGS KEYBOARDS ----------------
+# ---------------- SETTINGS KEYBOARDS & SUMMARY ----------------
+def build_settings_summary(cfg: dict) -> str:
+    start_txt = cfg.get("start_text") or ""
+    start_preview = start_txt if len(start_txt) <= 140 else start_txt[:140] + "..."
+    photo_status = "Set ✅" if cfg.get("start_photo") else "None ❌"
+    custom_btns = cfg.get("start_buttons", [])
+    if custom_btns:
+        btn_summary = f"{len(custom_btns)} Custom"
+    elif cfg.get("use_default_start_buttons", True):
+        btn_summary = "Default"
+    else:
+        btn_summary = "None"
+
+    req_badge = "ON ✅" if cfg.get("request_enabled") else "OFF ❌"
+    join_badge = "ON ✅" if cfg.get("join_enabled") else "OFF ❌"
+    req_msg = cfg.get("request_msg") or DEFAULT_SETTINGS["request_msg"]
+    join_msg = cfg.get("join_msg") or DEFAULT_SETTINGS["join_msg"]
+
+    return (
+        "⚙️ **Bot Settings Panel**\n\n"
+        f"📝 **Current Start Msg:**\n{start_preview}\n\n"
+        f"🖼️ **Start Photo:** `{photo_status}`\n"
+        f"🔘 **Start Buttons:** `{btn_summary}`\n"
+        f"📦 **MB Style:** `{cfg.get('mb_style', 'bracket_mb')}`\n"
+        f"📩 **Request Mode:** `{req_badge}` ({len(cfg.get('request_channels', []))} ch)\n"
+        f"💬 **Request Msg:** {req_msg}\n"
+        f"➕ **Join Mode:** `{join_badge}` ({len(cfg.get('join_channels', []))} ch)\n"
+        f"💬 **Join Msg:** {join_msg}"
+    )
+
+
 def settings_main_keyboard(cfg: dict) -> InlineKeyboardMarkup:
     req_badge = "ON ✅" if cfg.get("request_enabled") else "OFF ❌"
     join_badge = "ON ✅" if cfg.get("join_enabled") else "OFF ❌"
@@ -175,18 +211,52 @@ def settings_main_keyboard(cfg: dict) -> InlineKeyboardMarkup:
             InlineKeyboardButton("🖼️ Start Photo", callback_data="st_photo"),
         ],
         [
-            InlineKeyboardButton("🔘 Start Buttons", callback_data="st_btns"),
+            InlineKeyboardButton("🔘 Start Buttons", callback_data="st_btns_menu"),
             InlineKeyboardButton(f"📦 MB Style: {mb_style}", callback_data="st_mb"),
         ],
         [
             InlineKeyboardButton(f"📩 Request ({req_badge})", callback_data="st_req_menu"),
-            InlineKeyboardButton(f"➕ Join ({join_badge})", callback_data="st_join_menu"),
+            InlineKeyboardButton("✏️ Request Msg", callback_data="st_req_msg"),
         ],
         [
-            InlineKeyboardButton("📋 View Config", callback_data="st_view"),
+            InlineKeyboardButton(f"➕ Join ({join_badge})", callback_data="st_join_menu"),
+            InlineKeyboardButton("✏️ Join Msg", callback_data="st_join_msg"),
+        ],
+        [
             InlineKeyboardButton("❌ Close", callback_data="st_close"),
         ],
     ])
+
+
+def start_buttons_menu_text(cfg: dict) -> str:
+    btns = cfg.get("start_buttons", [])
+    if btns:
+        lines = ["🔘 **Start Buttons Manager**\n\n**നിലവിലുള്ള ബട്ടണുകൾ:**"]
+        for i, b in enumerate(btns, start=1):
+            lines.append(f"{i}. **{b.get('text')}** → `{b.get('url')}`")
+        return "\n".join(lines)
+    if cfg.get("use_default_start_buttons", True):
+        return "🔘 **Start Buttons Manager**\n\nനിലവിൽ **Default buttons** ആണ് ഉപയോഗിക്കുന്നത്. പുതിയ ബട്ടൺ ആഡ് ചെയ്യാൻ `➕ Add Button` ക്ലിക്ക് ചെയ്യുക."
+    return "🔘 **Start Buttons Manager**\n\nനിലവിൽ custom buttons ഒന്നും ആഡ് ചെയ്തിട്ടില്ല."
+
+
+def start_buttons_menu_keyboard(cfg: dict) -> InlineKeyboardMarkup:
+    btns = cfg.get("start_buttons", [])
+    rows = [
+        [
+            InlineKeyboardButton("➕ Add Button", callback_data="st_btn_add"),
+            InlineKeyboardButton("🔄 Reset Default", callback_data="st_btn_default"),
+        ]
+    ]
+    for idx, b in enumerate(btns):
+        rows.append([
+            InlineKeyboardButton(
+                f"🗑️ Remove: {b.get('text', 'Btn')[:25]}",
+                callback_data=f"st_btn_del:{idx}",
+            )
+        ])
+    rows.append([InlineKeyboardButton("⬅️ Back", callback_data="st_back")])
+    return InlineKeyboardMarkup(rows)
 
 
 def request_channel_keyboard(cfg: dict) -> InlineKeyboardMarkup:
@@ -198,7 +268,10 @@ def request_channel_keyboard(cfg: dict) -> InlineKeyboardMarkup:
                 callback_data="st_req_toggle",
             ),
             InlineKeyboardButton("➕ Add Request Ch", callback_data="st_req_add"),
-        ]
+        ],
+        [
+            InlineKeyboardButton("✏️ Edit Request Msg", callback_data="st_req_msg"),
+        ],
     ]
     for idx, ch in enumerate(cfg.get("request_channels", [])):
         rows.append([
@@ -220,7 +293,10 @@ def join_channel_keyboard(cfg: dict) -> InlineKeyboardMarkup:
                 callback_data="st_join_toggle",
             ),
             InlineKeyboardButton("➕ Add Join Ch", callback_data="st_join_add"),
-        ]
+        ],
+        [
+            InlineKeyboardButton("✏️ Edit Join Msg", callback_data="st_join_msg"),
+        ],
     ]
     for idx, ch in enumerate(cfg.get("join_channels", [])):
         rows.append([
@@ -250,25 +326,31 @@ async def handle_join_request(client, join_request: ChatJoinRequest):
 
 async def check_request_and_join_access(
     client, user_id: int, retry_url: str
-) -> tuple[bool, list[list[InlineKeyboardButton]]]:
+) -> tuple[bool, str, list[list[InlineKeyboardButton]]]:
     """
-    Returns (is_allowed, buttons_rows).
+    Returns (is_allowed, prompt_message, buttons_rows).
     Request and Join are completely separate and can each be toggled ON/OFF.
     """
     cfg = get_settings()
     buttons: list[list[InlineKeyboardButton]] = []
+    messages: list[str] = []
 
     # 1. Request check (only if enabled)
     if cfg.get("request_enabled"):
+        missing_req = False
         for ch in cfg.get("request_channels", []):
             cid = ch.get("chat_id")
             link = ch.get("link") or UPDATE_CHANNEL_URL
             already_req = req_col.find_one({"user_id": user_id, "chat_id": cid}) is not None
             if not already_req:
+                missing_req = True
                 buttons.append([InlineKeyboardButton("📩 Request Channel", url=link)])
+        if missing_req:
+            messages.append(cfg.get("request_msg") or DEFAULT_SETTINGS["request_msg"])
 
     # 2. Join check (only if enabled; user must actually be a member)
     if cfg.get("join_enabled"):
+        missing_join = False
         for ch in cfg.get("join_channels", []):
             cid = ch.get("chat_id")
             link = ch.get("link") or MAIN_CHANNEL_URL
@@ -288,13 +370,17 @@ async def check_request_and_join_access(
                 is_member = False
 
             if not is_member:
+                missing_join = True
                 buttons.append([InlineKeyboardButton("➕ Join Channel", url=link)])
+        if missing_join:
+            messages.append(cfg.get("join_msg") or DEFAULT_SETTINGS["join_msg"])
 
     if not buttons:
-        return True, []
+        return True, "", []
 
     buttons.append([InlineKeyboardButton("🔄 Try Again", url=retry_url)])
-    return False, buttons
+    combined_msg = "\n\n".join(messages)
+    return False, combined_msg, buttons
 
 
 # ---------------- ADMIN /SETTINGS COMMAND & HANDLERS ----------------
@@ -307,7 +393,7 @@ async def open_settings_panel(client, message):
     ADMIN_STATES.pop(message.from_user.id, None)
     cfg = get_settings()
     await message.reply_text(
-        "⚙️ **Bot Settings Panel**\nതാഴെയുള്ള ബട്ടണുകൾ വഴി live ആയി മാറ്റാം:",
+        build_settings_summary(cfg),
         reply_markup=settings_main_keyboard(cfg),
     )
 
@@ -330,46 +416,70 @@ async def settings_callback_handler(client, callback_query):
     if data == "st_back":
         ADMIN_STATES.pop(uid, None)
         await callback_query.message.edit_text(
-            "⚙️ **Bot Settings Panel**\nതാഴെയുള്ള ബട്ടണുകൾ വഴി live ആയി മാറ്റാം:",
+            build_settings_summary(cfg),
             reply_markup=settings_main_keyboard(cfg),
         )
         return
 
-    if data == "st_view":
-        req_chs = cfg.get("request_channels", [])
-        join_chs = cfg.get("join_channels", [])
-        text = (
-            "📋 **Current Bot Settings**\n\n"
-            f"• **Request Mode:** {'ON ✅' if cfg.get('request_enabled') else 'OFF ❌'} ({len(req_chs)} ch)\n"
-            f"• **Join Mode:** {'ON ✅' if cfg.get('join_enabled') else 'OFF ❌'} ({len(join_chs)} ch)\n"
-            f"• **MB Style:** `{cfg.get('mb_style')}`\n"
-            f"• **Start Photo:** `{'Set' if cfg.get('start_photo') else 'None'}`\n"
-            f"• **Custom Start Buttons:** `{len(cfg.get('start_buttons', []))}`"
-        )
-        await callback_query.message.edit_text(text, reply_markup=settings_main_keyboard(cfg))
-        return
-
     if data == "st_msg":
         ADMIN_STATES[uid] = {"step": "set_start_msg", "data": {}}
+        current_msg = cfg.get("start_text") or ""
         await callback_query.message.edit_text(
-            "✏️ പുതിയ **Start Message** അയക്കൂ (`{user_name}` എന്ന് ഉപയോഗിക്കാം).\n"
+            f"✏️ **നിലവിലുള്ള Start Message:**\n{current_msg}\n\n"
+            "പുതിയ **Start Message** അയക്കൂ (`{user_name}` ഉപയോഗിക്കാം).\n"
             "റദ്ദാക്കാൻ `/cancel` അയക്കുക."
         )
         return
 
     if data == "st_photo":
         ADMIN_STATES[uid] = {"step": "set_start_photo", "data": {}}
+        cur_photo = cfg.get("start_photo") or "None"
         await callback_query.message.edit_text(
-            "🖼️ പുതിയ **Start Photo** അയക്കൂ.\n"
+            f"🖼️ **നിലവിലുള്ള Start Photo:** `{cur_photo}`\n\n"
+            "പുതിയ **Start Photo** അയക്കൂ.\n"
             "ഫോട്ടോ ഒഴിവാക്കാൻ `none` എന്ന് അയക്കുക അല്ലെങ്കിൽ `/cancel` അയക്കുക."
         )
         return
 
-    if data == "st_btns":
-        ADMIN_STATES[uid] = {"step": "set_start_btns", "data": {}}
+    if data == "st_btns_menu":
+        ADMIN_STATES.pop(uid, None)
         await callback_query.message.edit_text(
-            "🔘 ഓരോ വരിയിലും `Button Text | https://link` എന്ന രീതിയിൽ Start Buttons അയക്കൂ.\n"
-            "Default buttons-ലേക്ക് മാറാൻ `default` എന്ന് അയക്കുക; എല്ലാം നീക്കാൻ `clear` എന്ന് അയക്കുക."
+            start_buttons_menu_text(cfg),
+            reply_markup=start_buttons_menu_keyboard(cfg),
+        )
+        return
+
+    if data == "st_btn_add":
+        ADMIN_STATES[uid] = {"step": "add_single_start_btn", "data": {}}
+        await callback_query.message.edit_text(
+            "➕ **പുതിയ ഒരു Start Button ആഡ് ചെയ്യുക**\n\n"
+            "ഇങ്ങനെ അയക്കൂ:\n`Button Name | https://example.com`\n\n"
+            "റദ്ദാക്കാൻ `/cancel` അയക്കുക."
+        )
+        return
+
+    if data == "st_btn_default":
+        save_settings({"start_buttons": [], "use_default_start_buttons": True})
+        updated = get_settings()
+        await callback_query.answer("Default buttons restored!")
+        await callback_query.message.edit_text(
+            start_buttons_menu_text(updated),
+            reply_markup=start_buttons_menu_keyboard(updated),
+        )
+        return
+
+    if data.startswith("st_btn_del:"):
+        idx = int(data.split(":", 1)[1])
+        btns = list(cfg.get("start_buttons", []))
+        if 0 <= idx < len(btns):
+            removed = btns.pop(idx)
+            use_def = False if btns else cfg.get("use_default_start_buttons", True)
+            save_settings({"start_buttons": btns, "use_default_start_buttons": use_def})
+            await callback_query.answer(f"Removed: {removed.get('text')}")
+        updated = get_settings()
+        await callback_query.message.edit_text(
+            start_buttons_menu_text(updated),
+            reply_markup=start_buttons_menu_keyboard(updated),
         )
         return
 
@@ -378,28 +488,43 @@ async def settings_callback_handler(client, callback_query):
         cur = cfg.get("mb_style", "bracket_mb")
         nxt = styles[(styles.index(cur) + 1) % len(styles)] if cur in styles else styles[0]
         save_settings({"mb_style": nxt})
+        updated = get_settings()
         await callback_query.answer(f"MB Style: {nxt}")
         await callback_query.message.edit_text(
-            "⚙️ **Bot Settings Panel**",
-            reply_markup=settings_main_keyboard(get_settings()),
+            build_settings_summary(updated),
+            reply_markup=settings_main_keyboard(updated),
         )
         return
 
-    # ---- Request Menu ----
+    # ---- Request Menu & Msg ----
     if data == "st_req_menu":
         await callback_query.message.edit_text(
-            "📩 **Request Channel Settings**\nയൂസർ join request അയച്ചാൽ മതി (approve ആയില്ലെങ്കിലും).",
+            f"📩 **Request Channel Settings**\n"
+            f"യൂസർ join request അയച്ചാൽ മതി.\n\n"
+            f"💬 **Current Request Msg:**\n{cfg.get('request_msg')}",
             reply_markup=request_channel_keyboard(cfg),
+        )
+        return
+
+    if data == "st_req_msg":
+        ADMIN_STATES[uid] = {"step": "set_req_msg", "data": {}}
+        await callback_query.message.edit_text(
+            f"✏️ **നിലവിലുള്ള Request Message:**\n{cfg.get('request_msg')}\n\n"
+            "Request ചാനലിൽ റിക്വസ്റ്റ് ചെയ്യാൻ പറയുന്ന പുതിയ മെസ്സേജ് അയക്കൂ\n"
+            "(റദ്ദാക്കാൻ `/cancel` അയക്കുക):"
         )
         return
 
     if data == "st_req_toggle":
         new_state = not bool(cfg.get("request_enabled"))
         save_settings({"request_enabled": new_state})
+        updated = get_settings()
         await callback_query.answer(f"Request {'ON' if new_state else 'OFF'}")
         await callback_query.message.edit_text(
-            "📩 **Request Channel Settings**",
-            reply_markup=request_channel_keyboard(get_settings()),
+            f"📩 **Request Channel Settings**\n"
+            f"യൂസർ join request അയച്ചാൽ മതി.\n\n"
+            f"💬 **Current Request Msg:**\n{updated.get('request_msg')}",
+            reply_markup=request_channel_keyboard(updated),
         )
         return
 
@@ -417,28 +542,45 @@ async def settings_callback_handler(client, callback_query):
         if 0 <= idx < len(chs):
             chs.pop(idx)
             save_settings({"request_channels": chs})
+        updated = get_settings()
         await callback_query.answer("Removed")
         await callback_query.message.edit_text(
-            "📩 **Request Channel Settings**",
-            reply_markup=request_channel_keyboard(get_settings()),
+            f"📩 **Request Channel Settings**\n"
+            f"യൂസർ join request അയച്ചാൽ മതി.\n\n"
+            f"💬 **Current Request Msg:**\n{updated.get('request_msg')}",
+            reply_markup=request_channel_keyboard(updated),
         )
         return
 
-    # ---- Join Menu ----
+    # ---- Join Menu & Msg ----
     if data == "st_join_menu":
         await callback_query.message.edit_text(
-            "➕ **Join Channel Settings**\nയൂസർ ചാനലിൽ join ചെയ്തിരിക്കണം.",
+            f"➕ **Join Channel Settings**\n"
+            f"യൂസർ ചാനലിൽ join ചെയ്തിരിക്കണം.\n\n"
+            f"💬 **Current Join Msg:**\n{cfg.get('join_msg')}",
             reply_markup=join_channel_keyboard(cfg),
+        )
+        return
+
+    if data == "st_join_msg":
+        ADMIN_STATES[uid] = {"step": "set_join_msg", "data": {}}
+        await callback_query.message.edit_text(
+            f"✏️ **നിലവിലുള്ള Join Message:**\n{cfg.get('join_msg')}\n\n"
+            "Join ചെയ്യാൻ പറയുന്ന പുതിയ മെസ്സേജ് അയക്കൂ\n"
+            "(റദ്ദാക്കാൻ `/cancel` അയക്കുക):"
         )
         return
 
     if data == "st_join_toggle":
         new_state = not bool(cfg.get("join_enabled"))
         save_settings({"join_enabled": new_state})
+        updated = get_settings()
         await callback_query.answer(f"Join {'ON' if new_state else 'OFF'}")
         await callback_query.message.edit_text(
-            "➕ **Join Channel Settings**",
-            reply_markup=join_channel_keyboard(get_settings()),
+            f"➕ **Join Channel Settings**\n"
+            f"യൂസർ ചാനലിൽ join ചെയ്തിരിക്കണം.\n\n"
+            f"💬 **Current Join Msg:**\n{updated.get('join_msg')}",
+            reply_markup=join_channel_keyboard(updated),
         )
         return
 
@@ -456,10 +598,13 @@ async def settings_callback_handler(client, callback_query):
         if 0 <= idx < len(chs):
             chs.pop(idx)
             save_settings({"join_channels": chs})
+        updated = get_settings()
         await callback_query.answer("Removed")
         await callback_query.message.edit_text(
-            "➕ **Join Channel Settings**",
-            reply_markup=join_channel_keyboard(get_settings()),
+            f"➕ **Join Channel Settings**\n"
+            f"യൂസർ ചാനലിൽ join ചെയ്തിരിക്കണം.\n\n"
+            f"💬 **Current Join Msg:**\n{updated.get('join_msg')}",
+            reply_markup=join_channel_keyboard(updated),
         )
         return
 
@@ -477,7 +622,8 @@ async def admin_step_listener(client, message):
 
     if message.text and message.text.strip() == "/cancel":
         ADMIN_STATES.pop(uid, None)
-        await message.reply_text("❌ റദ്ദാക്കി.", reply_markup=settings_main_keyboard(get_settings()))
+        cfg = get_settings()
+        await message.reply_text("❌ റദ്ദാക്കി.", reply_markup=settings_main_keyboard(cfg))
         message.stop_propagation()
         return
 
@@ -489,41 +635,80 @@ async def admin_step_listener(client, message):
     if step == "set_start_msg" and message.text:
         save_settings({"start_text": message.text})
         ADMIN_STATES.pop(uid, None)
-        await message.reply_text("✅ Start Message അപ്ഡേറ്റ് ചെയ്തു!", reply_markup=settings_main_keyboard(get_settings()))
+        updated = get_settings()
+        await message.reply_text(
+            "✅ Start Message അപ്ഡേറ്റ് ചെയ്തു!\n\n" + build_settings_summary(updated),
+            reply_markup=settings_main_keyboard(updated),
+        )
         message.stop_propagation()
 
     elif step == "set_start_photo":
         if message.photo:
             save_settings({"start_photo": message.photo.file_id})
             ADMIN_STATES.pop(uid, None)
-            await message.reply_text("✅ Start Photo അപ്ഡേറ്റ് ചെയ്തു!", reply_markup=settings_main_keyboard(get_settings()))
+            updated = get_settings()
+            await message.reply_text(
+                "✅ Start Photo അപ്ഡേറ്റ് ചെയ്തു!\n\n" + build_settings_summary(updated),
+                reply_markup=settings_main_keyboard(updated),
+            )
         elif message.text and message.text.strip().lower() == "none":
             save_settings({"start_photo": None})
             ADMIN_STATES.pop(uid, None)
-            await message.reply_text("✅ Start Photo നീക്കി!", reply_markup=settings_main_keyboard(get_settings()))
+            updated = get_settings()
+            await message.reply_text(
+                "✅ Start Photo നീക്കി!\n\n" + build_settings_summary(updated),
+                reply_markup=settings_main_keyboard(updated),
+            )
         else:
             await message.reply_text("⚠️ ഒരു Photo അയക്കൂ അല്ലെങ്കിൽ `none` എന്ന് അയക്കൂ.")
         message.stop_propagation()
 
-    elif step == "set_start_btns" and message.text:
+    elif step == "add_single_start_btn" and message.text:
         raw = message.text.strip()
-        if raw.lower() == "default":
-            save_settings({"start_buttons": [], "use_default_start_buttons": True})
-            ADMIN_STATES.pop(uid, None)
-            await message.reply_text("✅ Default Start Buttons സെറ്റ് ചെയ്തു!", reply_markup=settings_main_keyboard(get_settings()))
-        elif raw.lower() == "clear":
-            save_settings({"start_buttons": [], "use_default_start_buttons": False})
-            ADMIN_STATES.pop(uid, None)
-            await message.reply_text("✅ എല്ലാ Start Buttons-ഉം നീക്കി!", reply_markup=settings_main_keyboard(get_settings()))
-        else:
-            btns = []
-            for line in raw.splitlines():
-                if "|" in line:
-                    b_text, b_url = line.split("|", 1)
-                    btns.append({"text": b_text.strip(), "url": b_url.strip()})
-            save_settings({"start_buttons": btns, "use_default_start_buttons": False})
-            ADMIN_STATES.pop(uid, None)
-            await message.reply_text(f"✅ {len(btns)} Start Buttons സേവ് ചെയ്തു!", reply_markup=settings_main_keyboard(get_settings()))
+        if "|" not in raw:
+            await message.reply_text(
+                "⚠️ തെറ്റായ ഫോർമാറ്റ്. ഇങ്ങനെ അയക്കൂ:\n`Button Name | https://example.com`"
+            )
+            message.stop_propagation()
+            return
+
+        b_text, b_url = raw.split("|", 1)
+        b_text = b_text.strip()
+        b_url = b_url.strip()
+        if not b_text or not b_url:
+            await message.reply_text("⚠️ Button name-ഉം URL-ഉം വ്യക്തമായി നൽകുക.")
+            message.stop_propagation()
+            return
+
+        btns = list(cfg.get("start_buttons", []))
+        btns.append({"text": b_text, "url": b_url})
+        save_settings({"start_buttons": btns, "use_default_start_buttons": False})
+        ADMIN_STATES.pop(uid, None)
+        updated = get_settings()
+        await message.reply_text(
+            f"✅ **Button added!** ({b_text})\n\n" + start_buttons_menu_text(updated),
+            reply_markup=start_buttons_menu_keyboard(updated),
+        )
+        message.stop_propagation()
+
+    elif step == "set_req_msg" and message.text:
+        save_settings({"request_msg": message.text.strip()})
+        ADMIN_STATES.pop(uid, None)
+        updated = get_settings()
+        await message.reply_text(
+            "✅ Request Message അപ്ഡേറ്റ് ചെയ്തു!",
+            reply_markup=request_channel_keyboard(updated),
+        )
+        message.stop_propagation()
+
+    elif step == "set_join_msg" and message.text:
+        save_settings({"join_msg": message.text.strip()})
+        ADMIN_STATES.pop(uid, None)
+        updated = get_settings()
+        await message.reply_text(
+            "✅ Join Message അപ്ഡേറ്റ് ചെയ്തു!",
+            reply_markup=join_channel_keyboard(updated),
+        )
         message.stop_propagation()
 
     elif step == "req_add_link" and message.text:
@@ -544,9 +729,10 @@ async def admin_step_listener(client, message):
         chs.append({"link": payload["link"], "chat_id": cid})
         save_settings({"request_channels": chs, "request_enabled": True})
         ADMIN_STATES.pop(uid, None)
+        updated = get_settings()
         await message.reply_text(
             "✅ Request Channel ആഡ് ചെയ്തു (Request Mode ON)!",
-            reply_markup=request_channel_keyboard(get_settings()),
+            reply_markup=request_channel_keyboard(updated),
         )
         message.stop_propagation()
 
@@ -568,9 +754,10 @@ async def admin_step_listener(client, message):
         chs.append({"link": payload["link"], "chat_id": cid})
         save_settings({"join_channels": chs, "join_enabled": True})
         ADMIN_STATES.pop(uid, None)
+        updated = get_settings()
         await message.reply_text(
             "✅ Join Channel ആഡ് ചെയ്തു (Join Mode ON)!",
-            reply_markup=join_channel_keyboard(get_settings()),
+            reply_markup=join_channel_keyboard(updated),
         )
         message.stop_propagation()
 
@@ -656,157 +843,4 @@ async def main_start_handler(client, message):
     if args and args.startswith("get_"):
         unique_id = args.replace("get_", "", 1)
         main_username = await get_main_bot_username(client)
-        retry_url = f"https://t.me/{main_username}?start={args}"
-
-        allowed, req_join_rows = await check_request_and_join_access(client, user_id, retry_url)
-        if not allowed:
-            await message.reply_text(
-                "⚠️ File kittaan munpu താഴെ കാണുന്ന channel-കളിൽ ആവശ്യമായ Request / Join പൂർത്തിയാക്കി **Try Again** ക്ലിക്ക് ചെയ്യുക.",
-                reply_markup=InlineKeyboardMarkup(req_join_rows),
-            )
-            return
-
-        file_doc = files_col.find_one({"file_unique_id": unique_id})
-        if not file_doc:
-            await message.reply_text("❌ File database-il kandilla.")
-            return
-
-        download_url = f"https://t.me/{FILE_BOT_USERNAME}?start=dl_{unique_id}"
-        keyboard = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("⬇️ Download File", url=download_url)]]
-        )
-        await message.reply_text(
-            f"✅ Verification complete!\nFile download cheyyaan thazhe ulla **Download** button click cheyyuka:\n\n**{file_doc.get('title', 'File')}**",
-            reply_markup=keyboard,
-        )
-        return
-
-    cfg = get_settings()
-    main_username = await get_main_bot_username(client)
-    user_name = message.from_user.first_name or "there"
-
-    raw_caption = cfg.get("start_text") or DEFAULT_SETTINGS["start_text"]
-    try:
-        caption_text = raw_caption.format(user_name=user_name)
-    except Exception:
-        caption_text = raw_caption
-
-    custom_btns = cfg.get("start_buttons", [])
-    if custom_btns:
-        btn_rows = [
-            [InlineKeyboardButton(b["text"], url=b["url"])]
-            for b in custom_btns
-            if b.get("text") and b.get("url")
-        ]
-        buttons = InlineKeyboardMarkup(btn_rows) if btn_rows else None
-    elif cfg.get("use_default_start_buttons", True):
-        buttons = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton(
-                        "➕ ADD ME TO YOUR GROUP ➕",
-                        url=f"https://t.me/{main_username}?startgroup=true",
-                    )
-                ],
-                [
-                    InlineKeyboardButton("📁 MAIN CHANNEL 📁", url=MAIN_CHANNEL_URL),
-                    InlineKeyboardButton("📢 UPDATE CHANNEL 📢", url=UPDATE_CHANNEL_URL),
-                ],
-                [
-                    InlineKeyboardButton("⚙️ COMMANDS ⚙️", callback_data="show_commands"),
-                    InlineKeyboardButton("🔍 SEARCH 🔍", callback_data="show_search"),
-                ],
-            ]
-        )
-    else:
-        buttons = None
-
-    start_photo = cfg.get("start_photo")
-    if start_photo:
-        is_local_path = isinstance(start_photo, str) and os.path.exists(start_photo)
-        is_telegram_id = isinstance(start_photo, str) and not os.path.sep in start_photo and not start_photo.startswith("http")
-        if is_local_path or is_telegram_id or (isinstance(start_photo, str) and start_photo.startswith("http")):
-            try:
-                await message.reply_photo(
-                    photo=start_photo,
-                    caption=caption_text,
-                    reply_markup=buttons,
-                )
-                return
-            except Exception as e:
-                print("Start photo error:", e, flush=True)
-
-    await message.reply_text(caption_text, reply_markup=buttons)
-
-
-@main_bot.on_callback_query(filters.regex("^(show_commands|show_search)$"))
-async def start_buttons_callback(client, callback_query):
-    if callback_query.data == "show_commands":
-        await callback_query.answer(
-            "/start - Bot start cheyyaan\nFile-inte peru type cheythaal file kittum!",
-            show_alert=True,
-        )
-    elif callback_query.data == "show_search":
-        await callback_query.answer(
-            "Group-il or ee DM-il file-inte peru type cheythu search cheyyuka!",
-            show_alert=True,
-        )
-
-
-# 5. Second Bot /start: direct file delivery
-@file_bot.on_message(filters.private & filters.command("start"))
-async def file_bot_start_handler(client, message):
-    if not message.from_user:
-        return
-
-    user_id = message.from_user.id
-    args = message.command[1] if len(message.command) > 1 else None
-    print("File bot DM /start from:", user_id, message.command, flush=True)
-
-    if not args or not args.startswith("dl_"):
-        await message.reply_text(
-            "👋 File download cheyyaan group-il ninnu file search cheythu Download button click cheyyuka."
-        )
-        return
-
-    unique_id = args.replace("dl_", "", 1)
-    file_doc = files_col.find_one({"file_unique_id": unique_id})
-    if not file_doc:
-        await message.reply_text("❌ File database-il kandilla.")
-        return
-
-    try:
-        await client.copy_message(
-            chat_id=user_id,
-            from_chat_id=file_doc["chat_id"],
-            message_id=file_doc["msg_id"],
-            caption=f"**{file_doc.get('title', 'File')}**",
-        )
-    except Exception as e:
-        print("File send error:", e, flush=True)
-        await message.reply_text(f"❌ File send cheyyaan pattiyilla: `{e}`")
-
-
-async def main():
-    start_health_server()
-    await main_bot.start()
-    try:
-        await file_bot.start()
-    except Exception:
-        if main_bot.is_initialized:
-            await main_bot.stop()
-        raise
-
-    print("Both Main Bot and File Sender Bot are running...", flush=True)
-    try:
-        await idle()
-    finally:
-        if main_bot.is_initialized:
-            await main_bot.stop()
-        if file_bot.is_initialized:
-            await file_bot.stop()
-
-
-if __name__ == "__main__":
-    # asyncio.run() alla, nammal ettavum mukalil undaakkiya athe loop thanne use cheyyanam
-    loop.run_until_complete(main())
+        retry_url
