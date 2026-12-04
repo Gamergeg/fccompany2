@@ -15,7 +15,8 @@ asyncio.set_event_loop(loop)
 
 from pyrogram import Client, filters, idle
 from pyrogram.enums import ChatMemberStatus, ChatType
-from pyrogram.errors import MessageNotModified, UserNotParticipant
+from pyrogram.errors import FloodWait, MessageNotModified, UserNotParticipant
+from pyrogram.handlers import MessageHandler
 from pyrogram.types import (
     ChatJoinRequest,
     InlineKeyboardButton,
@@ -35,8 +36,7 @@ API_ID = int(required("API_ID"))
 API_HASH = required("API_HASH")
 
 MAIN_BOT_TOKEN = required("MAIN_BOT_TOKEN")
-FILE_BOT_TOKEN = required("FILE_BOT_TOKEN")
-FILE_BOT_USERNAME = required("FILE_BOT_USERNAME").lstrip("@")
+FILE_BOT_TOKEN = required("FILE_BOT_TOKEN")  # default file bot (settings-il ninnu maattaam)
 
 MONGO_URI = required("MONGO_URI")
 DB_NAME = os.getenv("DB_NAME", "FcsonicBotDB")
@@ -79,6 +79,7 @@ req_col = db["join_requests"]
 settings_col = db["bot_settings"]
 tokens_col = db["dl_tokens"]
 del_col = db["auto_delete"]
+batch_col = db["batches"]
 
 try:
     mongo_client.admin.command("ping")
@@ -103,7 +104,10 @@ DEFAULT_SETTINGS = {
     "start_photo": START_IMAGE,
     "start_buttons": [],
     "use_default_start_buttons": True,
-    "mb_style": "bracket_mb",
+    # Search list
+    "search_header": "🔎 **{query}** — {count} result(s)",
+    "search_btn": "[{size}] {name}",
+    "search_limit": 10,
     # Request
     "request_enabled": bool(DEFAULT_REQ_CHANNEL_ID),
     "request_channels": (
@@ -128,11 +132,15 @@ DEFAULT_SETTINGS = {
     "get_del_min": 5,
     "file_warn_msg": "⚠️ ഈ ഫയൽ **{time} മിനിറ്റിനുള്ളിൽ** ഡിലീറ്റ് ആകും (Copyright കാരണം). വേഗം Save / Forward ചെയ്യൂ!",
     "file_deleted_msg": "🗑️ Copyright കാരണം ഫയൽ ഡിലീറ്റ് ചെയ്തു. വീണ്ടും വേണമെങ്കിൽ സെർച്ച് ചെയ്യൂ.",
+    # File bot (None = ENV token)
+    "file_bot_token": None,
 }
 
-# Edit cheyyaavunna text fields: field -> (label, back menu, hint)
+# field -> (label, back menu, hint)
 TEXT_FIELDS = {
     "start_text": ("Start Msg", "main", "`{user_name}` = user-inte peru.\n"),
+    "search_header": ("Search List Msg", "search", "`{query}` = search cheytha vaakku, `{count}` = ennam.\n"),
+    "search_btn": ("Search List Button", "search", "`{size}` = file size, `{name}` = file name.\n"),
     "request_msg": ("Request Msg", "req", ""),
     "req_btn_text": ("Request Button", "req", ""),
     "join_msg": ("Join Msg", "join", ""),
@@ -144,11 +152,12 @@ TEXT_FIELDS = {
     "file_deleted_msg": ("File Deleted Msg", "ad", ""),
 }
 
-# Number fields (minutes)
+# field -> (label, back menu, min, max, is_minutes)
 NUM_FIELDS = {
-    "file_del_min": ("File Auto Delete (min)", "ad"),
-    "search_del_min": ("Search Result Auto Delete (min)", "ad"),
-    "get_del_min": ("Get File Msg Auto Delete (min)", "ad"),
+    "file_del_min": ("File Auto Delete", "ad", 0, 1440, True),
+    "search_del_min": ("Search List Auto Delete", "search", 0, 1440, True),
+    "get_del_min": ("Get File Msg Auto Delete", "get", 0, 1440, True),
+    "search_limit": ("Search Results Count", "search", 1, 50, False),
 }
 
 
@@ -173,18 +182,11 @@ def as_int(v, default=0) -> int:
         return default
 
 
-def format_file_size(size_bytes: int, style: str) -> str:
-    size_bytes = size_bytes or 0
-    mb = size_bytes / (1024 * 1024)
-    gb = size_bytes / (1024 * 1024 * 1024)
-
-    if style == "compact_mb":
-        return f"{round(mb, 1)}MB"
-    if style == "bracket_gb":
-        return f"[{round(gb, 2)} GB]"
-    if style == "two_dec_gb":
-        return f"[{gb:.2f} GB]"
-    return f"[{round(mb, 1)} MB]"
+def human_size(size_bytes) -> str:
+    mb = (size_bytes or 0) / (1024 * 1024)
+    if mb >= 1024:
+        return f"{mb / 1024:.2f} GB"
+    return f"{mb:.1f} MB"
 
 
 # ---------------- CLIENTS ----------------
@@ -195,12 +197,8 @@ main_bot = Client(
     bot_token=MAIN_BOT_TOKEN,
 )
 
-file_bot = Client(
-    "FileSenderBot",
-    api_id=API_ID,
-    api_hash=API_HASH,
-    bot_token=FILE_BOT_TOKEN,
-)
+file_bot = None            # start_file_bot() set cheyyum
+file_bot_username = None
 
 _cached_main_username = None
 ADMIN_STATES = {}
@@ -223,8 +221,7 @@ async def safe_edit(msg, text, kb=None):
 
 
 # ---------------- AUTO DELETE ----------------
-def schedule_delete(bot: str, chat_id: int, msg_ids, minutes: int, notice: dict = None):
-    """bot = 'main' / 'file'. minutes 0 aanenkil onnum cheyyilla."""
+def schedule_delete(bot: str, chat_id: int, msg_ids, minutes, notice: dict = None):
     minutes = as_int(minutes)
     if minutes <= 0 or not msg_ids:
         return
@@ -249,6 +246,9 @@ async def auto_delete_worker():
             jobs = list(del_col.find({"delete_at": {"$lte": now}}).limit(50))
             for job in jobs:
                 client = main_bot if job.get("bot") == "main" else file_bot
+                if client is None:
+                    del_col.delete_one({"_id": job["_id"]})
+                    continue
                 try:
                     await client.delete_messages(job["chat_id"], job["msg_ids"])
                 except Exception as e:
@@ -293,11 +293,11 @@ def main_text(cfg: dict) -> str:
         f"📝 **Start Msg:** {st_preview}\n"
         f"🖼️ **Start Photo:** `{'Set ✅' if cfg.get('start_photo') else 'None ❌'}`\n"
         f"🔘 **Start Buttons:** `{btn_lbl}`\n"
-        f"📦 **MB Style:** `{cfg.get('mb_style', 'bracket_mb')}`\n"
         f"📩 **Request:** `{onoff(cfg.get('request_enabled'))}` ({len(cfg.get('request_channels', []))} ch)\n"
         f"➕ **Join:** `{onoff(cfg.get('join_enabled'))}` ({len(cfg.get('join_channels', []))} ch)\n"
         f"⏱️ **Auto Delete:** File `{mins(cfg.get('file_del_min'))}` | "
-        f"Search `{mins(cfg.get('search_del_min'))}` | Get File `{mins(cfg.get('get_del_min'))}`"
+        f"List `{mins(cfg.get('search_del_min'))}` | Get File `{mins(cfg.get('get_del_min'))}`\n"
+        f"🤖 **File Bot:** @{file_bot_username or '-'}"
     )
 
 
@@ -308,8 +308,8 @@ def main_kb(cfg: dict) -> InlineKeyboardMarkup:
             InlineKeyboardButton("🖼️ Start Photo", callback_data="st_photo"),
         ],
         [
-            InlineKeyboardButton("🔘 Start Buttons", callback_data="st_btns_menu"),
-            InlineKeyboardButton(f"📦 MB: {cfg.get('mb_style', 'bracket_mb')}", callback_data="st_mb"),
+            InlineKeyboardButton("🔘 Start Buttons", callback_data="st_menu:btns"),
+            InlineKeyboardButton("🔎 Search List", callback_data="st_menu:search"),
         ],
         [
             InlineKeyboardButton(f"📩 Request ({onoff(cfg.get('request_enabled'))})", callback_data="st_menu:req"),
@@ -319,7 +319,35 @@ def main_kb(cfg: dict) -> InlineKeyboardMarkup:
             InlineKeyboardButton("🎟️ Get File", callback_data="st_menu:get"),
             InlineKeyboardButton("⏱️ Auto Delete", callback_data="st_menu:ad"),
         ],
+        [
+            InlineKeyboardButton("🤖 File Bot", callback_data="st_menu:fb"),
+            InlineKeyboardButton("🔗 Batch Link", callback_data="st_batch"),
+        ],
         [InlineKeyboardButton("❌ Close", callback_data="st_close")],
+    ])
+
+
+def search_text(cfg: dict) -> str:
+    return (
+        "🔎 **Search List Settings**\n\n"
+        f"💬 **List Msg:** {cfg.get('search_header')}\n"
+        f"🔘 **Button Format:** `{cfg.get('search_btn')}`\n"
+        f"🔢 **Results:** `{as_int(cfg.get('search_limit'), 10)}`\n"
+        f"⏱️ **Auto Delete:** `{mins(cfg.get('search_del_min'))}`"
+    )
+
+
+def search_kb(cfg: dict) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✏️ List Msg", callback_data="st_edit:search_header"),
+            InlineKeyboardButton("🔘 Button Format", callback_data="st_edit:search_btn"),
+        ],
+        [
+            InlineKeyboardButton(f"🔢 Results: {as_int(cfg.get('search_limit'), 10)}", callback_data="st_num:search_limit"),
+            InlineKeyboardButton(f"⏱️ Delete: {mins(cfg.get('search_del_min'))}", callback_data="st_num:search_del_min"),
+        ],
+        [InlineKeyboardButton("⬅️ Back", callback_data="st_back")],
     ])
 
 
@@ -371,9 +399,7 @@ def join_kb(cfg: dict) -> InlineKeyboardMarkup:
             InlineKeyboardButton("✏️ Join Msg", callback_data="st_edit:join_msg"),
             InlineKeyboardButton("🔘 Join Button", callback_data="st_edit:join_btn_text"),
         ],
-        [
-            InlineKeyboardButton("🔄 Try Again Button", callback_data="st_edit:retry_btn_text"),
-        ],
+        [InlineKeyboardButton("🔄 Try Again Button", callback_data="st_edit:retry_btn_text")],
     ]
     for i, ch in enumerate(cfg.get("join_channels", [])):
         rows.append([
@@ -398,17 +424,16 @@ def get_kb(cfg: dict) -> InlineKeyboardMarkup:
             InlineKeyboardButton("✏️ Get File Msg", callback_data="st_edit:get_file_msg"),
             InlineKeyboardButton("🔘 Get File Button", callback_data="st_edit:get_file_btn"),
         ],
-        [InlineKeyboardButton("⏱️ Auto Delete Time", callback_data="st_num:get_del_min")],
+        [InlineKeyboardButton(f"⏱️ Delete: {mins(cfg.get('get_del_min'))}", callback_data="st_num:get_del_min")],
         [InlineKeyboardButton("⬅️ Back", callback_data="st_back")],
     ])
 
 
 def ad_text(cfg: dict) -> str:
     return (
-        "⏱️ **Auto Delete Settings**\n"
-        "(`0` = OFF)\n\n"
+        "⏱️ **Auto Delete Settings** (`0` = OFF)\n\n"
         f"📁 **File:** `{mins(cfg.get('file_del_min'))}`\n"
-        f"🔎 **Search Result:** `{mins(cfg.get('search_del_min'))}`\n"
+        f"🔎 **Search List:** `{mins(cfg.get('search_del_min'))}`\n"
         f"🎟️ **Get File Msg:** `{mins(cfg.get('get_del_min'))}`\n\n"
         f"⚠️ **Warning Msg:** {cfg.get('file_warn_msg')}\n\n"
         f"🗑️ **Deleted Msg:** {cfg.get('file_deleted_msg')}"
@@ -419,15 +444,32 @@ def ad_kb(cfg: dict) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton(f"📁 File: {mins(cfg.get('file_del_min'))}", callback_data="st_num:file_del_min"),
-            InlineKeyboardButton(f"🔎 Search: {mins(cfg.get('search_del_min'))}", callback_data="st_num:search_del_min"),
+            InlineKeyboardButton(f"🔎 List: {mins(cfg.get('search_del_min'))}", callback_data="st_num:search_del_min"),
         ],
-        [
-            InlineKeyboardButton(f"🎟️ Get File: {mins(cfg.get('get_del_min'))}", callback_data="st_num:get_del_min"),
-        ],
+        [InlineKeyboardButton(f"🎟️ Get File: {mins(cfg.get('get_del_min'))}", callback_data="st_num:get_del_min")],
         [
             InlineKeyboardButton("✏️ Warning Msg", callback_data="st_edit:file_warn_msg"),
             InlineKeyboardButton("✏️ Deleted Msg", callback_data="st_edit:file_deleted_msg"),
         ],
+        [InlineKeyboardButton("⬅️ Back", callback_data="st_back")],
+    ])
+
+
+def fb_text(cfg: dict) -> str:
+    src = "Settings" if cfg.get("file_bot_token") else "ENV (FILE_BOT_TOKEN)"
+    return (
+        "🤖 **File Bot Settings**\n\n"
+        f"**നിലവിലെ File Bot:** @{file_bot_username or '-'}\n"
+        f"**Token from:** `{src}`\n\n"
+        "Copyright കാരണം bot പോയാൽ BotFather-ൽ പുതിയ bot ഉണ്ടാക്കി **🔄 Change File Bot** ഞെക്കി token അയക്കുക.\n"
+        "⚠️ പുതിയ bot-നെ **DB Channel-ൽ Admin** ആക്കാൻ മറക്കരുത്."
+    )
+
+
+def fb_kb(cfg: dict) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 Change File Bot", callback_data="st_fb_change")],
+        [InlineKeyboardButton("♻️ Reset to ENV Bot", callback_data="st_fb_reset")],
         [InlineKeyboardButton("⬅️ Back", callback_data="st_back")],
     ])
 
@@ -448,12 +490,10 @@ def start_buttons_text(cfg: dict) -> str:
 
 
 def start_buttons_kb(cfg: dict) -> InlineKeyboardMarkup:
-    rows = [
-        [
-            InlineKeyboardButton("➕ Add Button", callback_data="st_btn_add"),
-            InlineKeyboardButton("🔄 Reset Default", callback_data="st_btn_default"),
-        ],
-    ]
+    rows = [[
+        InlineKeyboardButton("➕ Add Button", callback_data="st_btn_add"),
+        InlineKeyboardButton("🔄 Reset Default", callback_data="st_btn_default"),
+    ]]
     for i, b in enumerate(cfg.get("start_buttons", [])):
         rows.append([
             InlineKeyboardButton(f"🗑️ Remove: {b.get('text', 'Button')[:25]}", callback_data=f"st_btn_del:{i}")
@@ -462,18 +502,25 @@ def start_buttons_kb(cfg: dict) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+def batch_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("💾 Save", callback_data="st_batch_save"),
+        InlineKeyboardButton("❌ Cancel", callback_data="st_batch_cancel"),
+    ]])
+
+
 def menu_view(name: str, cfg: dict):
-    if name == "req":
-        return req_text(cfg), req_kb(cfg)
-    if name == "join":
-        return join_text(cfg), join_kb(cfg)
-    if name == "get":
-        return get_text(cfg), get_kb(cfg)
-    if name == "ad":
-        return ad_text(cfg), ad_kb(cfg)
-    if name == "btns":
-        return start_buttons_text(cfg), start_buttons_kb(cfg)
-    return main_text(cfg), main_kb(cfg)
+    views = {
+        "search": (search_text, search_kb),
+        "req": (req_text, req_kb),
+        "join": (join_text, join_kb),
+        "get": (get_text, get_kb),
+        "ad": (ad_text, ad_kb),
+        "fb": (fb_text, fb_kb),
+        "btns": (start_buttons_text, start_buttons_kb),
+    }
+    t, k = views.get(name, (main_text, main_kb))
+    return t(cfg), k(cfg)
 
 
 # ---------------- JOIN REQUEST & ACCESS CHECK ----------------
@@ -500,34 +547,27 @@ async def is_channel_member(cid: int, uid: int) -> bool:
         print(f"[MEMBER CHECK ERROR] chat={cid}, user={uid}: {e}", flush=True)
         return False
 
-    if member.status in {
-        ChatMemberStatus.OWNER,
-        ChatMemberStatus.ADMINISTRATOR,
-        ChatMemberStatus.MEMBER,
-    }:
+    if member.status in {ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.MEMBER}:
         return True
     if member.status == ChatMemberStatus.RESTRICTED:
         return bool(getattr(member, "is_member", False))
     return False
 
 
-async def check_request_and_join_access(user_id: int, file_key: str):
-    """Returns: (is_allowed, prompt_message, buttons_rows)"""
+async def check_access(user_id: int, kind: str, key: str):
+    """Returns: (is_allowed, prompt_message, buttons_rows). kind = 'f' (file) / 'b' (batch)"""
     cfg = get_settings()
     uid = int(user_id)
-    buttons = []
-    messages = []
+    buttons, messages = [], []
 
     req_btn = (cfg.get("req_btn_text") or "").strip() or DEFAULT_SETTINGS["req_btn_text"]
     join_btn = (cfg.get("join_btn_text") or "").strip() or DEFAULT_SETTINGS["join_btn_text"]
     retry_btn = (cfg.get("retry_btn_text") or "").strip() or DEFAULT_SETTINGS["retry_btn_text"]
 
-    # 1. JOIN REQUEST CHECK
     if cfg.get("request_enabled"):
-        need_req = False
+        need = False
         for ch in cfg.get("request_channels") or []:
-            raw_cid = ch.get("chat_id")
-            link = (ch.get("link") or "").strip()
+            raw_cid, link = ch.get("chat_id"), (ch.get("link") or "").strip()
             if raw_cid is None or not link:
                 continue
             cid = int(raw_cid)
@@ -535,58 +575,82 @@ async def check_request_and_join_access(user_id: int, file_key: str):
             if not ok:
                 ok = await is_channel_member(cid, uid)
             if not ok:
-                need_req = True
+                need = True
                 buttons.append([InlineKeyboardButton(req_btn, url=link)])
-        if need_req:
+        if need:
             messages.append((cfg.get("request_msg") or "").strip() or DEFAULT_SETTINGS["request_msg"])
 
-    # 2. JOIN CHECK
     if cfg.get("join_enabled"):
-        need_join = False
+        need = False
         for ch in cfg.get("join_channels") or []:
-            raw_cid = ch.get("chat_id")
-            link = (ch.get("link") or "").strip()
+            raw_cid, link = ch.get("chat_id"), (ch.get("link") or "").strip()
             if raw_cid is None or not link:
                 continue
-            cid = int(raw_cid)
-            if not await is_channel_member(cid, uid):
-                need_join = True
+            if not await is_channel_member(int(raw_cid), uid):
+                need = True
                 buttons.append([InlineKeyboardButton(join_btn, url=link)])
-        if need_join:
+        if need:
             messages.append((cfg.get("join_msg") or "").strip() or DEFAULT_SETTINGS["join_msg"])
 
     if not buttons:
         return True, "", []
 
-    buttons.append([InlineKeyboardButton(retry_btn, callback_data=f"retry:{file_key}")])
+    buttons.append([InlineKeyboardButton(retry_btn, callback_data=f"retry:{kind}:{key}")])
     return False, "\n\n".join(messages), buttons
 
 
-def create_dl_token(user_id: int, file_key: str) -> str:
+def resolve_target(kind: str, key: str):
+    """Returns (title, items) or None. item = {chat_id, msg_id, file_name}"""
+    if kind == "b":
+        batch = batch_col.find_one({"_id": key})
+        if not batch or not batch.get("items"):
+            return None
+        return batch.get("title") or f"📦 {len(batch['items'])} Files", batch["items"]
+
+    doc = files_col.find_one({"file_unique_id": key})
+    if not doc or doc.get("msg_id") is None:
+        return None
+    title = doc.get("file_name") or doc.get("title") or "File"
+    item = {"chat_id": doc.get("chat_id", DB_CHANNEL_ID), "msg_id": doc["msg_id"], "file_name": doc.get("file_name")}
+    return title, [item]
+
+
+def create_dl_token(user_id: int, kind: str, key: str) -> str:
     token = secrets.token_urlsafe(9)
     tokens_col.insert_one({
         "_id": token,
         "user_id": int(user_id),
-        "file_key": file_key,
+        "kind": kind,
+        "key": key,
         "created_at": datetime.now(timezone.utc),
     })
     return token
 
 
-def get_file_screen(user_id: int, doc: dict):
+def get_file_screen(user_id: int, kind: str, key: str, title: str):
     cfg = get_settings()
-    file_title = doc.get("file_name") or doc.get("title") or "File"
     raw_msg = cfg.get("get_file_msg") or DEFAULT_SETTINGS["get_file_msg"]
     if "{file_name}" in raw_msg:
-        text = raw_msg.replace("{file_name}", file_title)
+        text = raw_msg.replace("{file_name}", title)
     else:
-        text = f"{raw_msg}\n\n**{file_title}**"
+        text = f"{raw_msg}\n\n**{title}**"
 
-    token = create_dl_token(user_id, doc["file_unique_id"])
+    token = create_dl_token(user_id, kind, key)
     btn_label = (cfg.get("get_file_btn") or "").strip() or DEFAULT_SETTINGS["get_file_btn"]
-    dl_url = f"https://t.me/{FILE_BOT_USERNAME}?start=dl_{token}"
-    markup = InlineKeyboardMarkup([[InlineKeyboardButton(btn_label, url=dl_url)]])
-    return text, markup
+    dl_url = f"https://t.me/{file_bot_username}?start=dl_{token}"
+    return text, InlineKeyboardMarkup([[InlineKeyboardButton(btn_label, url=dl_url)]])
+
+
+async def gate_view(user_id: int, kind: str, key: str):
+    """Returns (status, text, markup). status = ok / blocked / missing"""
+    target = resolve_target(kind, key)
+    if not target:
+        return "missing", "❌ ഈ ഫയൽ ഇപ്പോൾ ലഭ്യമല്ല.", None
+    ok, msg, btns = await check_access(user_id, kind, key)
+    if not ok:
+        return "blocked", msg, InlineKeyboardMarkup(btns)
+    text, markup = get_file_screen(user_id, kind, key, target[0])
+    return "ok", text, markup
 
 
 # ---------------- /SETTINGS & CALLBACKS ----------------
@@ -595,7 +659,6 @@ async def settings_cmd(client, message):
     if not message.from_user or message.from_user.id not in ADMIN_IDS:
         await message.reply_text("⛔ ഈ കമാൻഡ് ഉപയോഗിക്കാൻ നിങ്ങൾക്ക് അനുമതിയില്ല.")
         return
-
     ADMIN_STATES.pop(message.from_user.id, None)
     cfg = get_settings()
     await message.reply_text(main_text(cfg), reply_markup=main_kb(cfg))
@@ -627,7 +690,6 @@ async def settings_cb(client, cq):
         await safe_edit(cq.message, text, kb)
         return
 
-    # ---- Generic text edit ----
     if data.startswith("st_edit:"):
         field = data.split(":", 1)[1]
         if field not in TEXT_FIELDS:
@@ -641,18 +703,19 @@ async def settings_cb(client, cq):
         )
         return
 
-    # ---- Generic number edit ----
     if data.startswith("st_num:"):
         field = data.split(":", 1)[1]
         if field not in NUM_FIELDS:
             await cq.answer("Unknown field")
             return
-        label, back = NUM_FIELDS[field]
+        label, back, lo, hi, is_min = NUM_FIELDS[field]
         ADMIN_STATES[uid] = {"step": "edit_num", "field": field, "back": back, "data": {}}
+        cur = mins(cfg.get(field)) if is_min else str(cfg.get(field))
+        extra = " (`0` = OFF)" if is_min else ""
         await safe_edit(
             cq.message,
-            f"⏱️ **{label}**\n\n**നിലവിൽ:** `{mins(cfg.get(field))}`\n\n"
-            "എത്ര മിനിറ്റ് എന്ന് നമ്പർ അയക്കൂ (`0` = OFF, max `1440`), അല്ലെങ്കിൽ `/cancel`:",
+            f"🔢 **{label}**\n\n**നിലവിൽ:** `{cur}`\n\n"
+            f"`{lo}` മുതൽ `{hi}` വരെ നമ്പർ അയക്കൂ{extra}, അല്ലെങ്കിൽ `/cancel`:",
         )
         return
 
@@ -664,11 +727,7 @@ async def settings_cb(client, cq):
         )
         return
 
-    if data == "st_btns_menu":
-        ADMIN_STATES.pop(uid, None)
-        await safe_edit(cq.message, start_buttons_text(cfg), start_buttons_kb(cfg))
-        return
-
+    # ---- Start buttons ----
     if data == "st_btn_add":
         ADMIN_STATES[uid] = {"step": "add_start_btn", "data": {}}
         await safe_edit(
@@ -689,31 +748,17 @@ async def settings_cb(client, cq):
         btns = list(cfg.get("start_buttons", []))
         if 0 <= idx < len(btns):
             btns.pop(idx)
-            save_settings({
-                "start_buttons": btns,
-                "use_default_start_buttons": False if btns else True,
-            })
+            save_settings({"start_buttons": btns, "use_default_start_buttons": not btns})
         updated = get_settings()
         await cq.answer("Removed")
         await safe_edit(cq.message, start_buttons_text(updated), start_buttons_kb(updated))
         return
 
-    if data == "st_mb":
-        styles = ["bracket_mb", "compact_mb", "bracket_gb", "two_dec_gb"]
-        cur = cfg.get("mb_style", "bracket_mb")
-        nxt = styles[(styles.index(cur) + 1) % len(styles)] if cur in styles else styles[0]
-        save_settings({"mb_style": nxt})
-        updated = get_settings()
-        await cq.answer(f"MB: {nxt}")
-        await safe_edit(cq.message, main_text(updated), main_kb(updated))
-        return
-
     # ---- Request ----
     if data == "st_req_toggle":
-        nxt = not bool(cfg.get("request_enabled"))
-        save_settings({"request_enabled": nxt})
+        save_settings({"request_enabled": not bool(cfg.get("request_enabled"))})
         updated = get_settings()
-        await cq.answer(f"Request {'ON' if nxt else 'OFF'}")
+        await cq.answer(f"Request {'ON' if updated.get('request_enabled') else 'OFF'}")
         await safe_edit(cq.message, req_text(updated), req_kb(updated))
         return
 
@@ -735,10 +780,9 @@ async def settings_cb(client, cq):
 
     # ---- Join ----
     if data == "st_join_toggle":
-        nxt = not bool(cfg.get("join_enabled"))
-        save_settings({"join_enabled": nxt})
+        save_settings({"join_enabled": not bool(cfg.get("join_enabled"))})
         updated = get_settings()
-        await cq.answer(f"Join {'ON' if nxt else 'OFF'}")
+        await cq.answer(f"Join {'ON' if updated.get('join_enabled') else 'OFF'}")
         await safe_edit(cq.message, join_text(updated), join_kb(updated))
         return
 
@@ -758,6 +802,68 @@ async def settings_cb(client, cq):
         await safe_edit(cq.message, join_text(updated), join_kb(updated))
         return
 
+    # ---- File bot ----
+    if data == "st_fb_change":
+        ADMIN_STATES[uid] = {"step": "set_file_bot_token", "data": {}}
+        await safe_edit(
+            cq.message,
+            "🤖 പുതിയ File Bot-ന്റെ **Token** (BotFather-ൽ നിന്ന്) അയക്കൂ (അല്ലെങ്കിൽ `/cancel`):\n\n"
+            "⚠️ ആദ്യം പുതിയ bot-നെ **DB Channel-ൽ Admin** ആക്കുക.",
+        )
+        return
+
+    if data == "st_fb_reset":
+        await cq.answer("Switching...")
+        try:
+            uname, db_ok = await start_file_bot(FILE_BOT_TOKEN)
+            save_settings({"file_bot_token": None})
+            note = "" if db_ok else "\n⚠️ ഈ bot-ന് DB Channel access ഇല്ല, Admin ആക്കുക!"
+            updated = get_settings()
+            await safe_edit(cq.message, f"✅ ENV File Bot @{uname} ആക്ടീവ്!{note}\n\n" + fb_text(updated), fb_kb(updated))
+        except Exception as e:
+            await safe_edit(cq.message, f"❌ ENV bot start ആയില്ല: `{e}`\n\n" + fb_text(cfg), fb_kb(cfg))
+        return
+
+    # ---- Batch link ----
+    if data == "st_batch":
+        ADMIN_STATES[uid] = {"step": "batch_collect", "data": {"items": []}}
+        await safe_edit(
+            cq.message,
+            "🔗 **Batch Link ഉണ്ടാക്കുക**\n\n"
+            "ഇനി ഫയലുകൾ ഇവിടെ അയക്കൂ (**Document / Video / Audio മാത്രം**).\n"
+            "എല്ലാം അയച്ചിട്ട് **💾 Save** ഞെക്കുക.",
+            batch_kb(),
+        )
+        return
+
+    if data == "st_batch_cancel":
+        ADMIN_STATES.pop(uid, None)
+        await safe_edit(cq.message, "❌ Batch റദ്ദാക്കി.\n\n" + main_text(cfg), main_kb(cfg))
+        return
+
+    if data == "st_batch_save":
+        state = ADMIN_STATES.get(uid)
+        items = (state or {}).get("data", {}).get("items", []) if state and state.get("step") == "batch_collect" else []
+        if not items:
+            await cq.answer("⚠️ ഒരു ഫയൽ പോലും ആഡ് ചെയ്തിട്ടില്ല!", show_alert=True)
+            return
+        code = secrets.token_urlsafe(6)
+        batch_col.insert_one({
+            "_id": code,
+            "items": items,
+            "title": f"📦 {len(items)} Files",
+            "created_at": datetime.now(timezone.utc),
+        })
+        ADMIN_STATES.pop(uid, None)
+        main_user = await get_main_bot_username()
+        link = f"https://t.me/{main_user}?start=batch_{code}"
+        await cq.answer("Saved!")
+        await cq.message.reply_text(
+            f"✅ **Batch Link Ready!** ({len(items)} files)\n\n`{link}`\n\n(ലിങ്കിൽ ടാപ്പ് ചെയ്താൽ കോപ്പി ആകും)",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔗 Open Link", url=link)]]),
+        )
+        return
+
     await cq.answer()
 
 
@@ -766,50 +872,25 @@ async def settings_cb(client, cq):
 async def retry_cb(client, cq):
     if not cq.from_user:
         return
-    file_key = cq.data.split(":", 1)[1]
-    doc = files_col.find_one({"file_unique_id": file_key})
-    if not doc:
-        await cq.answer("❌ ഈ ഫയൽ ഇപ്പോൾ ലഭ്യമല്ല.", show_alert=True)
-        return
+    parts = cq.data.split(":", 2)
+    if len(parts) == 3:
+        kind, key = parts[1], parts[2]
+    else:  # pazhaya buttons (retry:key)
+        kind, key = "f", parts[1]
 
-    ok, msg, btns = await check_request_and_join_access(cq.from_user.id, file_key)
-    if not ok:
+    status, text, markup = await gate_view(cq.from_user.id, kind, key)
+    if status == "missing":
+        await cq.answer(text, show_alert=True)
+        return
+    if status == "blocked":
         await cq.answer("⚠️ ഇതുവരെ Request/Join ചെയ്തിട്ടില്ല! ചെയ്തിട്ട് വീണ്ടും Try Again ഞെക്കൂ.", show_alert=True)
-        await safe_edit(cq.message, msg, InlineKeyboardMarkup(btns))
-        return
-
-    text, markup = get_file_screen(cq.from_user.id, doc)
-    await cq.answer("✅ Verified!")
-    try:
         await safe_edit(cq.message, text, markup)
-        target = cq.message
-    except Exception:
-        target = await cq.message.reply_text(text, reply_markup=markup)
-
-    cfg = get_settings()
-    schedule_delete("main", target.chat.id, [target.id], cfg.get("get_del_min"))
-
-
-# ---------------- DB FILE INDEXER ----------------
-@file_bot.on_message(filters.chat(DB_CHANNEL_ID) & (filters.document | filters.video | filters.audio))
-async def index_channel_file(client, message):
-    media = message.document or message.video or message.audio
-    if not media:
         return
 
-    file_name = getattr(media, "file_name", None) or message.caption or "Untitled_File"
-    clean_title = re.sub(r"[._-]+", " ", file_name).strip()
-
-    doc = {
-        "file_id": media.file_id,
-        "file_unique_id": media.file_unique_id,
-        "file_name": file_name,
-        "title": clean_title,
-        "file_size": media.file_size,
-        "msg_id": message.id,
-        "chat_id": message.chat.id,
-    }
-    files_col.update_one({"file_unique_id": media.file_unique_id}, {"$set": doc}, upsert=True)
+    await cq.answer("✅ Verified!")
+    await safe_edit(cq.message, text, markup)
+    cfg = get_settings()
+    schedule_delete("main", cq.message.chat.id, [cq.message.id], cfg.get("get_del_min"))
 
 
 # ---------------- SEARCH & ADMIN STEP INPUT ----------------
@@ -838,29 +919,28 @@ async def group_or_admin_text(client, message):
             field = state["field"]
             save_settings({field: message.text})
             ADMIN_STATES.pop(uid, None)
-            updated = get_settings()
-            m_text, m_kb = menu_view(state.get("back", "main"), updated)
+            m_text, m_kb = menu_view(state.get("back", "main"), get_settings())
             await message.reply_text(f"✅ **{TEXT_FIELDS[field][0]}** അപ്ഡേറ്റ് ചെയ്തു!\n\n{m_text}", reply_markup=m_kb)
             return
 
         if step == "edit_num":
-            if not text.isdigit() or not (0 <= int(text) <= 1440):
-                await message.reply_text("⚠️ `0` മുതൽ `1440` വരെയുള്ള നമ്പർ അയക്കൂ.")
-                return
             field = state["field"]
+            label, back, lo, hi, is_min = NUM_FIELDS[field]
+            if not text.isdigit() or not (lo <= int(text) <= hi):
+                await message.reply_text(f"⚠️ `{lo}` മുതൽ `{hi}` വരെയുള്ള നമ്പർ അയക്കൂ.")
+                return
             save_settings({field: int(text)})
             ADMIN_STATES.pop(uid, None)
-            updated = get_settings()
-            m_text, m_kb = menu_view(state.get("back", "main"), updated)
-            await message.reply_text(f"✅ **{NUM_FIELDS[field][0]}** = `{mins(int(text))}`\n\n{m_text}", reply_markup=m_kb)
+            m_text, m_kb = menu_view(back, get_settings())
+            shown = mins(int(text)) if is_min else text
+            await message.reply_text(f"✅ **{label}** = `{shown}`\n\n{m_text}", reply_markup=m_kb)
             return
 
         if step == "set_start_photo":
             if text.lower() == "none":
                 save_settings({"start_photo": None})
                 ADMIN_STATES.pop(uid, None)
-                updated = get_settings()
-                await message.reply_text("✅ Start Photo നീക്കി!", reply_markup=main_kb(updated))
+                await message.reply_text("✅ Start Photo നീക്കി!", reply_markup=main_kb(get_settings()))
             else:
                 await message.reply_text("⚠️ ഫോട്ടോ അയക്കൂ അല്ലെങ്കിൽ `none` എന്ന് അയക്കൂ.")
             return
@@ -869,8 +949,7 @@ async def group_or_admin_text(client, message):
             if "|" not in text:
                 await message.reply_text("⚠️ `Button Name | https://example.com` എന്ന ഫോർമാറ്റിൽ അയക്കൂ.")
                 return
-            b_text, b_url = text.split("|", 1)
-            b_text, b_url = b_text.strip(), b_url.strip()
+            b_text, b_url = [x.strip() for x in text.split("|", 1)]
             if not b_text or not b_url.startswith(("http://", "https://", "tg://")):
                 await message.reply_text("⚠️ പേരും ശരിയായ ലിങ്കും (`https://...`) നൽകുക.")
                 return
@@ -885,50 +964,66 @@ async def group_or_admin_text(client, message):
             )
             return
 
-        if step == "req_link":
-            if not text.startswith("https://t.me/"):
-                await message.reply_text("⚠️ `https://t.me/+...` എന്ന ലിങ്ക് അയക്കൂ.")
-                return
-            payload["link"] = text
-            state["step"] = "req_id"
-            await message.reply_text("🆔 ഇനി Request Channel-ന്റെ **Channel ID** (`-100...`) അയക്കൂ:")
-            return
-
-        if step == "req_id":
-            try:
-                cid = int(text)
-            except ValueError:
-                await message.reply_text("⚠️ ശരിയായ Channel ID (`-100...`) നമ്പർ ആയി അയക്കൂ.")
-                return
-            chs = list(cfg.get("request_channels", []))
-            chs.append({"link": payload["link"], "chat_id": cid})
-            save_settings({"request_channels": chs, "request_enabled": True})
-            ADMIN_STATES.pop(uid, None)
-            updated = get_settings()
-            await message.reply_text("✅ Request Channel ആഡ് ചെയ്തു!\n\n" + req_text(updated), reply_markup=req_kb(updated))
-            return
-
-        if step == "join_link":
+        if step in ("req_link", "join_link"):
             if not text.startswith("https://t.me/"):
                 await message.reply_text("⚠️ `https://t.me/...` എന്ന ലിങ്ക് അയക്കൂ.")
                 return
             payload["link"] = text
-            state["step"] = "join_id"
-            await message.reply_text("🆔 ഇനി Join Channel-ന്റെ **Channel ID** (`-100...`) അയക്കൂ:")
+            state["step"] = "req_id" if step == "req_link" else "join_id"
+            await message.reply_text("🆔 ഇനി ആ ചാനലിന്റെ **Channel ID** (`-100...`) അയക്കൂ:")
             return
 
-        if step == "join_id":
+        if step in ("req_id", "join_id"):
             try:
                 cid = int(text)
             except ValueError:
                 await message.reply_text("⚠️ ശരിയായ Channel ID (`-100...`) നമ്പർ ആയി അയക്കൂ.")
                 return
-            chs = list(cfg.get("join_channels", []))
+            is_req = step == "req_id"
+            list_key = "request_channels" if is_req else "join_channels"
+            chs = list(cfg.get(list_key, []))
             chs.append({"link": payload["link"], "chat_id": cid})
-            save_settings({"join_channels": chs, "join_enabled": True})
+            save_settings({list_key: chs, ("request_enabled" if is_req else "join_enabled"): True})
             ADMIN_STATES.pop(uid, None)
             updated = get_settings()
-            await message.reply_text("✅ Join Channel ആഡ് ചെയ്തു!\n\n" + join_text(updated), reply_markup=join_kb(updated))
+            note = ""
+            try:
+                await main_bot.get_chat(cid)
+            except Exception:
+                note = "\n⚠️ Main bot-ന് ഈ ചാനൽ access ഇല്ല. Main bot-നെ അവിടെ **Admin** ആക്കുക!"
+            if is_req:
+                await message.reply_text(f"✅ Request Channel ആഡ് ചെയ്തു!{note}\n\n" + req_text(updated), reply_markup=req_kb(updated))
+            else:
+                await message.reply_text(f"✅ Join Channel ആഡ് ചെയ്തു!{note}\n\n" + join_text(updated), reply_markup=join_kb(updated))
+            return
+
+        if step == "set_file_bot_token":
+            token = text
+            try:
+                await message.delete()  # token chat-il kidakkaathirikkan
+            except Exception:
+                pass
+            if not re.fullmatch(r"\d+:[A-Za-z0-9_-]{30,}", token):
+                await message.reply_text("⚠️ ഇത് ശരിയായ Bot Token അല്ല. വീണ്ടും അയക്കൂ അല്ലെങ്കിൽ `/cancel`.")
+                return
+            if token == MAIN_BOT_TOKEN:
+                await message.reply_text("⚠️ ഇത് Main Bot-ന്റെ token ആണ്. വേറെ bot-ന്റെ token അയക്കൂ.")
+                return
+            wait = await message.reply_text("⏳ പുതിയ File Bot start ചെയ്യുന്നു...")
+            try:
+                uname, db_ok = await start_file_bot(token)
+            except Exception as e:
+                await safe_edit(wait, f"❌ ഈ token വെച്ച് bot start ആയില്ല: `{e}`\nപഴയ bot തന്നെ തുടരുന്നു.")
+                return
+            save_settings({"file_bot_token": token})
+            ADMIN_STATES.pop(uid, None)
+            note = "" if db_ok else "\n⚠️ ഈ bot-ന് DB Channel access ഇല്ല! DB Channel-ൽ **Admin** ആക്കുക, അല്ലെങ്കിൽ ഫയൽ അയക്കില്ല."
+            updated = get_settings()
+            await safe_edit(wait, f"✅ പുതിയ File Bot @{uname} ആക്ടീവ്!{note}\n\n" + fb_text(updated), fb_kb(updated))
+            return
+
+        if step == "batch_collect":
+            await message.reply_text("⚠️ ഫയൽ മാത്രം അയക്കൂ (Document / Video / Audio). കഴിഞ്ഞാൽ **💾 Save**.", reply_markup=batch_kb())
             return
 
         return
@@ -938,11 +1033,10 @@ async def group_or_admin_text(client, message):
         return
 
     cfg = get_settings()
+    limit = max(1, min(50, as_int(cfg.get("search_limit"), 10)))
     words = [re.escape(w) for w in text.split() if w]
     pattern = ".*".join(words)
-    results = list(
-        files_col.find({"title": {"$regex": pattern, "$options": "i"}}).limit(10)
-    )
+    results = list(files_col.find({"title": {"$regex": pattern, "$options": "i"}}).limit(limit))
 
     if not results:
         if message.chat.type == ChatType.PRIVATE:
@@ -951,37 +1045,74 @@ async def group_or_admin_text(client, message):
         return
 
     main_user = await get_main_bot_username()
-    style = cfg.get("mb_style", "bracket_mb")
+    btn_tpl = cfg.get("search_btn") or DEFAULT_SETTINGS["search_btn"]
     buttons = []
     for f in results:
-        size = format_file_size(f.get("file_size"), style)
-        label = f"{size} {f.get('title', 'File')}"[:60]
+        label = btn_tpl.replace("{size}", human_size(f.get("file_size"))).replace("{name}", f.get("title") or "File")
         buttons.append([
-            InlineKeyboardButton(
-                label,
-                url=f"https://t.me/{main_user}?start=file_{f['file_unique_id']}",
-            )
+            InlineKeyboardButton(label[:64], url=f"https://t.me/{main_user}?start=file_{f['file_unique_id']}")
         ])
 
-    sent = await message.reply_text(
-        f"🔎 **{text}** — {len(results)} result(s)",
-        reply_markup=InlineKeyboardMarkup(buttons),
-        quote=True,
-    )
+    header = (cfg.get("search_header") or DEFAULT_SETTINGS["search_header"])
+    header = header.replace("{query}", text).replace("{count}", str(len(results)))
+
+    sent = await message.reply_text(header, reply_markup=InlineKeyboardMarkup(buttons), quote=True)
     schedule_delete("main", sent.chat.id, [sent.id], cfg.get("search_del_min"))
 
 
-# ---------------- ADMIN START PHOTO INPUT ----------------
+# ---------------- ADMIN PHOTO / BATCH FILE INPUT ----------------
 @main_bot.on_message(filters.private & filters.photo)
 async def admin_photo_input(client, message):
     uid = message.from_user.id if message.from_user else 0
     state = ADMIN_STATES.get(uid)
-    if uid not in ADMIN_IDS or not state or state.get("step") != "set_start_photo":
+    if uid not in ADMIN_IDS or not state:
+        return
+    if state.get("step") == "batch_collect":
+        await message.reply_text("⚠️ ഫോട്ടോ പറ്റില്ല. Document / Video / Audio മാത്രം.", reply_markup=batch_kb())
+        return
+    if state.get("step") != "set_start_photo":
         return
     save_settings({"start_photo": message.photo.file_id})
     ADMIN_STATES.pop(uid, None)
-    updated = get_settings()
-    await message.reply_text("✅ Start Photo അപ്ഡേറ്റ് ചെയ്തു!", reply_markup=main_kb(updated))
+    await message.reply_text("✅ Start Photo അപ്ഡേറ്റ് ചെയ്തു!", reply_markup=main_kb(get_settings()))
+
+
+@main_bot.on_message(filters.private & (filters.document | filters.video | filters.audio))
+async def admin_batch_file(client, message):
+    uid = message.from_user.id if message.from_user else 0
+    state = ADMIN_STATES.get(uid)
+    if uid not in ADMIN_IDS or not state or state.get("step") != "batch_collect":
+        return
+
+    media = message.document or message.video or message.audio
+    file_name = getattr(media, "file_name", None) or message.caption or "Untitled_File"
+
+    # DB channel-ilekku copy (Main bot DB channel-il admin aayirikkanam)
+    try:
+        copied = await message.copy(DB_CHANNEL_ID)
+    except Exception as e:
+        await message.reply_text(f"❌ DB Channel-ലേക്ക് കോപ്പി ആയില്ല: `{e}`\nMain bot-നെ DB Channel-ൽ **Admin** ആക്കുക.")
+        return
+
+    item = {"chat_id": DB_CHANNEL_ID, "msg_id": copied.id, "file_name": file_name}
+    state["data"].setdefault("items", []).append(item)
+
+    # Search-ilum kittaan index cheyyunnu
+    files_col.update_one(
+        {"file_unique_id": media.file_unique_id},
+        {"$set": {
+            "file_unique_id": media.file_unique_id,
+            "file_name": file_name,
+            "title": re.sub(r"[._-]+", " ", file_name).strip(),
+            "file_size": media.file_size,
+            "msg_id": copied.id,
+            "chat_id": DB_CHANNEL_ID,
+        }},
+        upsert=True,
+    )
+
+    count = len(state["data"]["items"])
+    await message.reply_text(f"✅ **{count}** ഫയൽ ആഡ് ചെയ്തു. ഇനിയും അയക്കാം, അല്ലെങ്കിൽ **💾 Save**.", reply_markup=batch_kb())
 
 
 # ---------------- MAIN BOT /START ----------------
@@ -1022,88 +1153,130 @@ async def send_start_message(message):
 async def start_cmd(client, message):
     arg = message.command[1] if len(message.command) > 1 else ""
 
-    if arg.startswith("file_") and message.chat.type == ChatType.PRIVATE and message.from_user:
-        file_key = arg[len("file_"):]
-        doc = files_col.find_one({"file_unique_id": file_key})
-        if not doc:
-            await message.reply_text("❌ ഈ ഫയൽ ഇപ്പോൾ ലഭ്യമല്ല.")
-            return
-
-        ok, msg, btns = await check_request_and_join_access(message.from_user.id, file_key)
-        if not ok:
-            await message.reply_text(msg, reply_markup=InlineKeyboardMarkup(btns))
-            return
-
-        text, markup = get_file_screen(message.from_user.id, doc)
+    if message.chat.type == ChatType.PRIVATE and message.from_user and arg.startswith(("file_", "batch_")):
+        kind = "f" if arg.startswith("file_") else "b"
+        key = arg.split("_", 1)[1]
+        status, text, markup = await gate_view(message.from_user.id, kind, key)
         sent = await message.reply_text(text, reply_markup=markup)
-        cfg = get_settings()
-        schedule_delete("main", sent.chat.id, [sent.id], cfg.get("get_del_min"))
+        if status == "ok":
+            schedule_delete("main", sent.chat.id, [sent.id], get_settings().get("get_del_min"))
         return
 
     await send_start_message(message)
 
 
-# ---------------- FILE BOT /START (file mathram) ----------------
-@file_bot.on_message(filters.private & filters.command("start"))
+# ---------------- FILE BOT HANDLERS ----------------
+async def index_channel_file(client, message):
+    media = message.document or message.video or message.audio
+    if not media:
+        return
+    file_name = getattr(media, "file_name", None) or message.caption or "Untitled_File"
+    files_col.update_one(
+        {"file_unique_id": media.file_unique_id},
+        {"$set": {
+            "file_unique_id": media.file_unique_id,
+            "file_name": file_name,
+            "title": re.sub(r"[._-]+", " ", file_name).strip(),
+            "file_size": media.file_size,
+            "msg_id": message.id,
+            "chat_id": message.chat.id,
+        }},
+        upsert=True,
+    )
+
+
+async def deliver_items(client, chat_id: int, items: list) -> list:
+    sent_ids = []
+    for it in items:
+        cap = f"**{it['file_name']}**" if it.get("file_name") else None
+        for _ in range(2):
+            try:
+                m = await client.copy_message(chat_id, it["chat_id"], it["msg_id"], caption=cap)
+                sent_ids.append(m.id)
+                break
+            except FloodWait as e:
+                await asyncio.sleep(e.value + 1)
+            except Exception as e:
+                print(f"[SEND FILE ERROR] {it}: {e}", flush=True)
+                break
+        if len(items) > 1:
+            await asyncio.sleep(0.5)
+    return sent_ids
+
+
 async def file_bot_start(client, message):
     arg = message.command[1] if len(message.command) > 1 else ""
     main_user = await get_main_bot_username()
 
     if not arg.startswith("dl_"):
-        await message.reply_text(
-            f"👋 ഫയൽ കിട്ടാൻ @{main_user} ൽ അല്ലെങ്കിൽ ഗ്രൂപ്പിൽ ഫയലിന്റെ പേര് സെർച്ച് ചെയ്യൂ."
-        )
+        await message.reply_text(f"👋 ഫയൽ കിട്ടാൻ @{main_user} ൽ അല്ലെങ്കിൽ ഗ്രൂപ്പിൽ ഫയലിന്റെ പേര് സെർച്ച് ചെയ്യൂ.")
         return
 
-    token = arg[len("dl_"):]
-    tok = tokens_col.find_one({"_id": token})
+    tok = tokens_col.find_one({"_id": arg[len("dl_"):]})
     if not tok or not message.from_user or tok.get("user_id") != message.from_user.id:
-        await message.reply_text(
-            f"⚠️ ഈ ലിങ്ക് കാലാവധി കഴിഞ്ഞു / നിങ്ങളുടേതല്ല. @{main_user} ൽ നിന്ന് വീണ്ടും എടുക്കൂ."
-        )
+        await message.reply_text(f"⚠️ ഈ ലിങ്ക് കാലാവധി കഴിഞ്ഞു / നിങ്ങളുടേതല്ല. @{main_user} ൽ നിന്ന് വീണ്ടും എടുക്കൂ.")
         return
 
-    doc = files_col.find_one({"file_unique_id": tok["file_key"]})
-    if not doc:
+    target = resolve_target(tok.get("kind", "f"), tok.get("key") or tok.get("file_key"))
+    if not target:
         await message.reply_text("❌ ഈ ഫയൽ ഇപ്പോൾ ലഭ്യമല്ല.")
         return
 
-    sent = None
-    try:
-        sent = await client.send_cached_media(
-            chat_id=message.chat.id,
-            file_id=doc["file_id"],
-            caption=f"**{doc.get('file_name', '')}**",
-        )
-    except Exception as e:
-        print(f"Send file error: {e}", flush=True)
-        try:
-            sent = await client.copy_message(message.chat.id, doc["chat_id"], doc["msg_id"])
-        except Exception as e2:
-            print(f"Copy file error: {e2}", flush=True)
-            await message.reply_text("⚠️ ഫയൽ അയക്കാൻ പറ്റിയില്ല. കുറച്ച് കഴിഞ്ഞ് ശ്രമിക്കൂ.")
-            return
+    sent_ids = await deliver_items(client, message.chat.id, target[1])
+    if not sent_ids:
+        await message.reply_text("⚠️ ഫയൽ അയക്കാൻ പറ്റിയില്ല. കുറച്ച് കഴിഞ്ഞ് ശ്രമിക്കൂ.")
+        return
 
-    # ---- File auto delete ----
     cfg = get_settings()
     del_min = as_int(cfg.get("file_del_min"))
-    if sent and del_min > 0:
-        warn_raw = cfg.get("file_warn_msg") or DEFAULT_SETTINGS["file_warn_msg"]
-        warn_text = warn_raw.replace("{time}", str(del_min))
+    if del_min > 0:
+        warn_text = (cfg.get("file_warn_msg") or DEFAULT_SETTINGS["file_warn_msg"]).replace("{time}", str(del_min))
         deleted_text = cfg.get("file_deleted_msg") or DEFAULT_SETTINGS["file_deleted_msg"]
         warn_id = None
         try:
-            warn = await sent.reply_text(warn_text, quote=True)
+            warn = await client.send_message(message.chat.id, warn_text)
             warn_id = warn.id
         except Exception as e:
             print(f"Warn msg error: {e}", flush=True)
-        schedule_delete(
-            "file",
-            message.chat.id,
-            [sent.id],
-            del_min,
-            notice={"msg_id": warn_id, "text": deleted_text},
-        )
+        schedule_delete("file", message.chat.id, sent_ids, del_min, notice={"msg_id": warn_id, "text": deleted_text})
+
+
+async def start_file_bot(token: str):
+    """Puthiya file bot start cheythu pazhayathu stop cheyyunnu. Returns (username, db_access_ok)."""
+    global file_bot, file_bot_username
+    bot_id = token.split(":", 1)[0]
+    new = Client(
+        f"FileBot_{bot_id}",
+        api_id=API_ID,
+        api_hash=API_HASH,
+        bot_token=token,
+        in_memory=True,
+    )
+    new.add_handler(MessageHandler(
+        index_channel_file,
+        filters.chat(DB_CHANNEL_ID) & (filters.document | filters.video | filters.audio),
+    ))
+    new.add_handler(MessageHandler(file_bot_start, filters.private & filters.command("start")))
+
+    await new.start()  # fail aayaal exception, pazhaya bot thudarum
+    me = await new.get_me()
+
+    old = file_bot
+    file_bot, file_bot_username = new, me.username
+    if old is not None:
+        try:
+            await old.stop()
+        except Exception as e:
+            print(f"Old file bot stop error: {e}", flush=True)
+
+    db_ok = True
+    try:
+        chat = await new.get_chat(DB_CHANNEL_ID)
+        print(f"[FILE BOT] @{me.username} DB channel OK -> {chat.title}", flush=True)
+    except Exception as e:
+        db_ok = False
+        print(f"[FILE BOT] @{me.username} DB channel ERROR: {e} (DB channel-il ADMIN aakkuka)", flush=True)
+    return me.username, db_ok
 
 
 # ---------------- STARTUP CHANNEL CHECK ----------------
@@ -1118,7 +1291,12 @@ async def warmup_channels():
             chat = await main_bot.get_chat(int(cid))
             print(f"[CHANNEL OK] {cid} -> {chat.title}", flush=True)
         except Exception as e:
-            print(f"[CHANNEL ERROR] {cid}: {e}  (Main bot-ne ee channel-il ADMIN aakkuka)", flush=True)
+            print(f"[CHANNEL ERROR] {cid}: {e} (Main bot-ne ee channel-il ADMIN aakkuka)", flush=True)
+    try:
+        await main_bot.get_chat(DB_CHANNEL_ID)
+        print("[MAIN BOT] DB channel OK", flush=True)
+    except Exception as e:
+        print(f"[MAIN BOT] DB channel ERROR: {e} (Batch link-nu main bot DB channel-il admin venam)", flush=True)
 
 
 # ---------------- RUN ----------------
@@ -1126,15 +1304,28 @@ async def main():
     global _worker_task
     start_health_server()
     await main_bot.start()
-    await file_bot.start()
     await get_main_bot_username()
+
+    cfg = get_settings()
+    token = cfg.get("file_bot_token") or FILE_BOT_TOKEN
+    try:
+        await start_file_bot(token)
+    except Exception as e:
+        print(f"[FILE BOT] Saved token fail: {e}", flush=True)
+        if token != FILE_BOT_TOKEN:
+            await start_file_bot(FILE_BOT_TOKEN)
+            save_settings({"file_bot_token": None})
+        else:
+            raise
+
     await warmup_channels()
     _worker_task = asyncio.create_task(auto_delete_worker())
     print("Both bots started!", flush=True)
     await idle()
     _worker_task.cancel()
     await main_bot.stop()
-    await file_bot.stop()
+    if file_bot:
+        await file_bot.stop()
 
 
 if __name__ == "__main__":
