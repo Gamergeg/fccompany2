@@ -336,6 +336,7 @@ def main_kb(cfg: dict) -> InlineKeyboardMarkup:
             InlineKeyboardButton("🤖 File Bot", callback_data="st_menu:fb"),
             InlineKeyboardButton("🔗 Batch Link", callback_data="st_batch"),
         ],
+        [InlineKeyboardButton("📢 Send Message to Users", callback_data="st_broadcast")],
         [InlineKeyboardButton("📊 About / Bot Stats", callback_data="st_about")],
         [InlineKeyboardButton("❌ Close", callback_data="st_close")],
     ])
@@ -931,6 +932,25 @@ async def settings_cb(client, cq):
         await safe_edit(cq.message, about_text(), InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Refresh", callback_data="st_about")], [InlineKeyboardButton("⬅️ Back", callback_data="st_back")]]))
         return
 
+    if data == "st_broadcast":
+        ADMIN_STATES[uid] = {"step": "broadcast_wait", "data": {}}
+        await safe_edit(
+            cq.message,
+            "📢 **Send Message to Users**\\n\\n"
+            "ഇപ്പോൾ അയക്കുന്ന അടുത്ത message / photo / video / document / audio / sticker users-ക്ക് broadcast ചെയ്യും. "
+            "Text, media എന്നിവയുടെ caption-ഉം സാധാരണ copy ചെയ്യും.\\n\\n"
+            "അയക്കേണ്ട post ഇവിടെ അയക്കുക. നിർത്താൻ `/cancel` അയക്കുക.",
+            InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="st_broadcast_cancel")],
+                                  [InlineKeyboardButton("⬅️ Back", callback_data="st_back")]])
+        )
+        return
+
+    if data == "st_broadcast_cancel":
+        ADMIN_STATES.pop(uid, None)
+        await safe_edit(cq.message, main_text(get_settings()), main_kb(get_settings()))
+        await cq.answer("Broadcast cancelled")
+        return
+
     if data == "st_nf_buttons":
         ADMIN_STATES.pop(uid, None)
         await safe_edit(cq.message, not_found_buttons_text(cfg), not_found_buttons_kb(cfg))
@@ -1259,8 +1279,15 @@ async def group_or_admin_text(client, message):
         return
 
     uid = message.from_user.id
-    record_user(message.from_user)
+    if message.chat.type == ChatType.PRIVATE:
+        record_user(message.from_user)
     text = message.text.strip()
+
+    # Broadcast content is handled by the dedicated lower-priority handler.
+    if message.chat.type == ChatType.PRIVATE and uid in ADMIN_IDS:
+        active_state = ADMIN_STATES.get(uid) or {}
+        if active_state.get("step") == "broadcast_wait":
+            return
 
     # ---------- Admin step handling (private) ----------
     if message.chat.type == ChatType.PRIVATE and uid in ADMIN_IDS and uid in ADMIN_STATES:
@@ -1690,20 +1717,51 @@ async def deliver_items(client, chat_id: int, items: list, user) -> list:
                 await asyncio.sleep(e.value + 1)
             except Exception as e:
                 last_error = e
-                print(f"[SEND FILE ERROR] attempt={attempt + 1}/3 item={it}: {e}", flush=True)
+                print(
+                    f"[SEND FILE ERROR] attempt={attempt + 1}/3 "
+                    f"user={chat_id} source={it.get('chat_id')}/{it.get('msg_id')} "
+                    f"type={type(e).__name__}: {e}",
+                    flush=True,
+                )
                 if attempt < 2:
                     await asyncio.sleep(attempt + 1)
         if last_error is not None:
-            # Remove the index only if the source post is confirmed missing.
-            # Do not erase it when the bot merely has a temporary permission/API issue.
+            # Only remove an index when Telegram confirms the source message is gone.
+            # Permission, channel-private, flood and transient API errors must NOT delete it.
+            err_name = type(last_error).__name__.lower()
+            err_text = str(last_error).lower()
+            confirmed_missing = any(x in err_name for x in (
+                "messageidinvalid", "messagenotfound", "messageempty"
+            )) or any(x in err_text for x in (
+                "message_id_invalid", "message not found", "message to copy not found",
+                "message_id_invalid"
+            ))
             try:
                 source = await client.get_messages(it.get("chat_id"), it.get("msg_id"))
-                source_missing = (source is None) or bool(getattr(source, "empty", False))
-                if source_missing:
+                source_missing = (
+                    source is None
+                    or bool(getattr(source, "empty", False))
+                    or str(getattr(source, "service", "")).lower() == "messageempty"
+                )
+                if confirmed_missing or source_missing:
                     files_col.delete_many({"chat_id": it.get("chat_id"), "msg_id": it.get("msg_id")})
-                    print(f"[STALE INDEX REMOVED] chat={it.get('chat_id')} msg={it.get('msg_id')}", flush=True)
-            except Exception as db_error:
-                print(f"[STALE INDEX CHECK ERROR] {db_error}; keeping index row", flush=True)
+                    print(
+                        f"[STALE INDEX REMOVED] confirmed missing source "
+                        f"chat={it.get('chat_id')} msg={it.get('msg_id')}",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[SOURCE KEPT] chat={it.get('chat_id')} msg={it.get('msg_id')}; "
+                        f"send failed due to {type(last_error).__name__}: {last_error}",
+                        flush=True,
+                    )
+            except Exception as check_error:
+                if confirmed_missing:
+                    files_col.delete_many({"chat_id": it.get("chat_id"), "msg_id": it.get("msg_id")})
+                    print(f"[STALE INDEX REMOVED] {check_error}", flush=True)
+                else:
+                    print(f"[SOURCE CHECK FAILED; INDEX KEPT] {check_error}", flush=True)
         if len(items) > 1:
             await asyncio.sleep(0.5)
     return sent_ids
@@ -1728,7 +1786,11 @@ async def file_bot_start(client, message):
 
     sent_ids = await deliver_items(client, message.chat.id, target[1], message.from_user)
     if not sent_ids:
-        await message.reply_text("⚠️ ഫയൽ അയക്കാൻ പറ്റിയില്ല. കുറച്ച് കഴിഞ്ഞ് ശ്രമിക്കൂ.")
+        await message.reply_text(
+            "⚠️ ഫയൽ ഇപ്പോൾ അയക്കാൻ കഴിഞ്ഞില്ല.\\n\\n"
+            "DB Channel-ൽ ഈ പഴയ പോസ്റ്റ് delete ചെയ്തിട്ടുണ്ടോ, File Bot-ന് channel access ഉണ്ടോ എന്ന് പരിശോധിക്കണം. "
+            "Admin-നെയും അറിയിച്ചിട്ടുണ്ട്. കുറച്ച് കഴിഞ്ഞ് വീണ്ടും ശ്രമിക്കൂ."
+        )
         return
 
     cfg = get_settings()
@@ -1780,11 +1842,99 @@ async def start_file_bot(token: str):
     db_ok = True
     try:
         chat = await new.get_chat(DB_CHANNEL_ID)
-        print(f"[FILE BOT] @{me.username} DB channel OK -> {chat.title}", flush=True)
+        member = await new.get_chat_member(DB_CHANNEL_ID, me.id)
+        status = getattr(member, "status", None)
+        status = getattr(status, "value", status)
+        status = str(status).lower() if status is not None else ""
+        if status not in {"owner", "creator", "administrator", "admin"}:
+            db_ok = False
+            print(
+                f"[FILE BOT WARNING] @{me.username} is not admin in DB channel "
+                f"({chat.title}); make File Bot an admin so new/edited posts are indexed.",
+                flush=True,
+            )
+        else:
+            print(f"[FILE BOT] @{me.username} DB channel OK -> {chat.title} (admin)", flush=True)
     except Exception as e:
         db_ok = False
-        print(f"[FILE BOT] @{me.username} DB channel ERROR: {e} (DB channel-il ADMIN aakkuka)", flush=True)
+        print(
+            f"[FILE BOT] @{me.username} DB channel ERROR: {type(e).__name__}: {e}. "
+            "Add File Bot to DB channel and make it admin.",
+            flush=True,
+        )
     return me.username, db_ok
+
+
+# ---------------- ADMIN USER BROADCAST ----------------
+@main_bot.on_message(filters.private, group=1)
+async def admin_broadcast_receiver(client, message):
+    """Copies one admin-supplied post to every recorded bot user."""
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        return
+    uid = int(message.from_user.id)
+    state = ADMIN_STATES.get(uid) or {}
+    if state.get("step") != "broadcast_wait":
+        return
+
+    if message.text and message.text.strip().split()[0].split("@")[0] == "/cancel":
+        ADMIN_STATES.pop(uid, None)
+        await message.reply_text("❌ Broadcast റദ്ദാക്കി.", reply_markup=main_kb(get_settings()))
+        return
+    if message.text and message.text.strip().startswith("/"):
+        await message.reply_text("⚠️ Command അല്ല, അയക്കേണ്ട post അയക്കുക. നിർത്താൻ `/cancel`.")
+        return
+
+    ADMIN_STATES.pop(uid, None)
+    try:
+        total = users_col.count_documents({})
+        await message.reply_text(
+            f"⏳ Broadcast ആരംഭിക്കുന്നു...\\n👥 Registered users: `{total}`"
+        )
+    except Exception as e:
+        print(f"[BROADCAST COUNT ERROR] {e}", flush=True)
+        total = 0
+
+    sent = failed = blocked = 0
+    cursor = users_col.find({}, {"_id": 1})
+    for row in cursor:
+        target_id = row.get("_id")
+        if not target_id:
+            continue
+        try:
+            await client.copy_message(
+                chat_id=int(target_id),
+                from_chat_id=message.chat.id,
+                message_id=message.id,
+            )
+            sent += 1
+        except FloodWait as e:
+            await asyncio.sleep(e.value + 1)
+            try:
+                await client.copy_message(
+                    chat_id=int(target_id),
+                    from_chat_id=message.chat.id,
+                    message_id=message.id,
+                )
+                sent += 1
+            except Exception as retry_error:
+                failed += 1
+                if "blocked" in str(retry_error).lower():
+                    blocked += 1
+        except Exception as e:
+            failed += 1
+            if "blocked" in str(e).lower() or "deactivated" in str(e).lower():
+                blocked += 1
+            print(f"[BROADCAST ERROR] user={target_id}: {type(e).__name__}: {e}", flush=True)
+        if (sent + failed) % 20 == 0:
+            await asyncio.sleep(1)
+
+    await message.reply_text(
+        "✅ **Broadcast പൂർത്തിയായി!**\\n\\n"
+        f"📨 Sent: `{sent}`\\n"
+        f"❌ Failed: `{failed}`\\n"
+        f"🚫 Blocked / Deactivated (approx): `{blocked}`",
+        reply_markup=main_kb(get_settings()),
+    )
 
 
 # ---------------- STARTUP CHANNEL CHECK ----------------
