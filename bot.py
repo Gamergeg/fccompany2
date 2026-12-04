@@ -686,25 +686,37 @@ async def handle_join_request(client, join_request: ChatJoinRequest):
 
 
 async def is_channel_member(cid: int, uid: int) -> bool:
+    """Telegram channel membership check; accepts owner/admin/member/restricted-member."""
     try:
-        member = await main_bot.get_chat_member(cid, uid)
+        member = await main_bot.get_chat_member(int(cid), int(uid))
     except UserNotParticipant:
         return False
     except Exception as e:
+        # Bot API getChatMember needs the bot to be an admin in the target channel
+        # for reliable checks of other users. Keep this visible in the bot logs.
         print(f"[MEMBER CHECK ERROR] chat={cid}, user={uid}: {e}", flush=True)
         return False
 
-    if member.status in {ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.MEMBER}:
+    status = getattr(member, "status", None)
+    status = getattr(status, "value", status)
+    status = str(status).lower() if status is not None else ""
+
+    if status in {"owner", "creator", "administrator", "admin", "member"}:
         return True
-    if member.status == ChatMemberStatus.RESTRICTED:
+    if status == "restricted":
         return bool(getattr(member, "is_member", False))
     return False
 
 
 async def check_access(user_id: int, kind: str, key: str):
-    """Returns: (is_allowed, prompt_message, buttons_rows). kind = 'f' (file) / 'b' (batch)"""
+    """Returns: (is_allowed, prompt_message, buttons_rows). kind = 'f' (file) / 'b' (batch)."""
     cfg = get_settings()
     uid = int(user_id)
+
+    # Bot admins must never be stopped by force-join/request verification.
+    if uid in ADMIN_IDS:
+        return True, "", []
+
     buttons, messages = [], []
 
     req_btn = (cfg.get("req_btn_text") or "").strip() or DEFAULT_SETTINGS["req_btn_text"]
@@ -718,9 +730,13 @@ async def check_access(user_id: int, kind: str, key: str):
             if raw_cid is None or not link:
                 continue
             cid = int(raw_cid)
-            ok = req_col.find_one({"user_id": uid, "chat_id": cid}) is not None
+            # A pending join request is enough: do not show Request button again.
+            # Also check actual membership so already-joined users pass even if
+            # their old request record is missing from MongoDB.
+            ok = await is_channel_member(cid, uid)
             if not ok:
-                ok = await is_channel_member(cid, uid)
+                request_doc = req_col.find_one({"user_id": uid, "chat_id": cid})
+                ok = bool(request_doc and request_doc.get("status") in (None, "requested", "approved"))
             if not ok:
                 need = True
                 buttons.append([InlineKeyboardButton(req_btn, url=link)])
