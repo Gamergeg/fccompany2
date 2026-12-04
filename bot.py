@@ -131,6 +131,9 @@ DEFAULT_SETTINGS = {
     # Get file
     "get_file_msg": "✅ Verification പൂർത്തിയായി! ഫയൽ എടുക്കാൻ താഴെയുള്ള ബട്ടൺ ക്ലിക്ക് ചെയ്യുക:\n\n**{file_name}**",
     "get_file_btn": "⬇️ Get The File",
+    # Caption and extra URL buttons shown under each delivered file
+    "file_caption": "🎬 **{file_name}**",
+    "file_buttons": [],
     # Auto delete (minutes, 0 = OFF)
     "file_del_min": 10,
     "search_del_min": 5,
@@ -156,6 +159,7 @@ TEXT_FIELDS = {
     "retry_btn_text": ("Try Again Button", "join", ""),
     "get_file_msg": ("Get File Msg", "get", "`{file_name}` = file-inte peru.\n"),
     "get_file_btn": ("Get File Button", "get", ""),
+    "file_caption": ("Delivered File Caption", "get", "`{file_name}` = movie/file name, `{user_name}` = user's first name, `{username}` = Telegram username. ഇവ ഉപയോഗിച്ച് caption തയ്യാറാക്കാം.\n"),
     "file_warn_msg": ("File Warning Msg", "ad", "`{time}` = minute.\n"),
     "file_deleted_msg": ("File Deleted Msg", "ad", ""),
 }
@@ -424,9 +428,11 @@ def join_kb(cfg: dict) -> InlineKeyboardMarkup:
 def get_text(cfg: dict) -> str:
     return (
         "🎟️ **Get File Settings**\n\n"
-        f"🔘 **Button:** `{cfg.get('get_file_btn')}`\n"
+        f"🔘 **Get Link Button:** `{cfg.get('get_file_btn')}`\n"
+        f"📝 **Delivered File Caption:** {cfg.get('file_caption', DEFAULT_SETTINGS['file_caption'])}\n"
+        f"🔗 **Extra File Buttons:** `{len(cfg.get('file_buttons', []))}`\n"
         f"⏱️ **Auto Delete:** `{mins(cfg.get('get_del_min'))}`\n"
-        f"💬 **Msg:** {cfg.get('get_file_msg')}"
+        f"💬 **Get Link Msg:** {cfg.get('get_file_msg')}"
     )
 
 
@@ -434,11 +440,39 @@ def get_kb(cfg: dict) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("✏️ Get File Msg", callback_data="st_edit:get_file_msg"),
-            InlineKeyboardButton("🔘 Get File Button", callback_data="st_edit:get_file_btn"),
+            InlineKeyboardButton("🔘 Get Link Button", callback_data="st_edit:get_file_btn"),
         ],
+        [InlineKeyboardButton("📝 File Caption", callback_data="st_edit:file_caption"),
+         InlineKeyboardButton("🔗 Extra File Buttons", callback_data="st_file_buttons")],
         [InlineKeyboardButton(f"⏱️ Delete: {mins(cfg.get('get_del_min'))}", callback_data="st_num:get_del_min")],
         [InlineKeyboardButton("⬅️ Back", callback_data="st_back")],
     ])
+
+
+def file_buttons_text(cfg: dict) -> str:
+    buttons = cfg.get("file_buttons", []) or []
+    if not buttons:
+        return (
+            "🔗 **Delivered File Extra Buttons**\n\n"
+            "ഇപ്പോൾ ഫയലിന്റെ അടിയിൽ കാണിക്കുന്ന Extra Buttons ഒന്നുമില്ല.\n"
+            "പുതിയത് ചേർക്കാൻ **➕ Add Button** അമർത്തുക.\n\n"
+            "Format: `Button Name | https://example.com`"
+        )
+    lines = ["🔗 **Delivered File Extra Buttons**\n"]
+    for i, button in enumerate(buttons, 1):
+        lines.append(f"{i}. **{button.get('text', 'Button')}** — `{button.get('url', '')}`")
+    return "\n".join(lines)
+
+
+def file_buttons_kb(cfg: dict) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton("➕ Add Button", callback_data="st_file_btn_add")]]
+    for i, button in enumerate(cfg.get("file_buttons", []) or []):
+        rows.append([
+            InlineKeyboardButton(f"✏️ Edit: {button.get('text', 'Button')[:20]}", callback_data=f"st_file_btn_edit:{i}"),
+            InlineKeyboardButton("🗑️ Remove", callback_data=f"st_file_btn_del:{i}"),
+        ])
+    rows.append([InlineKeyboardButton("⬅️ Back", callback_data="st_menu:get")])
+    return InlineKeyboardMarkup(rows)
 
 
 def ad_text(cfg: dict) -> str:
@@ -868,6 +902,50 @@ async def settings_cb(client, cq):
         await safe_edit(cq.message, start_buttons_text(updated), start_buttons_kb(updated))
         return
 
+    # ---- Delivered file extra buttons ----
+    if data == "st_file_buttons":
+        ADMIN_STATES.pop(uid, None)
+        await safe_edit(cq.message, file_buttons_text(cfg), file_buttons_kb(cfg))
+        return
+
+    if data == "st_file_btn_add":
+        ADMIN_STATES[uid] = {"step": "add_file_btn", "data": {}}
+        await safe_edit(
+            cq.message,
+            "➕ **Delivered File-ന്റെ അടിയിൽ Button ചേർക്കുക**\n\n"
+            "ഇങ്ങനെ അയക്കൂ: `Button Name | https://example.com`\n"
+            "ഉദാ: `Join Channel | https://t.me/mychannel`\n\n"
+            "റദ്ദാക്കാൻ `/cancel`:",
+        )
+        return
+
+    if data.startswith("st_file_btn_edit:"):
+        idx = as_int(data.split(":", 1)[1], -1)
+        buttons = list(cfg.get("file_buttons", []) or [])
+        if not (0 <= idx < len(buttons)):
+            await cq.answer("Button ലഭിച്ചില്ല.", show_alert=True)
+            return
+        ADMIN_STATES[uid] = {"step": "edit_file_btn", "index": idx, "data": {}}
+        current = buttons[idx]
+        await safe_edit(
+            cq.message,
+            f"✏️ **Extra Button Edit ചെയ്യുക**\n\nനിലവിൽ: **{current.get('text')}**\n`{current.get('url')}`\n\n"
+            "പുതിയത് ഇങ്ങനെ അയക്കൂ: `Button Name | https://example.com`\n"
+            "റദ്ദാക്കാൻ `/cancel`:",
+        )
+        return
+
+    if data.startswith("st_file_btn_del:"):
+        idx = as_int(data.split(":", 1)[1], -1)
+        buttons = list(cfg.get("file_buttons", []) or [])
+        if 0 <= idx < len(buttons):
+            buttons.pop(idx)
+            save_settings({"file_buttons": buttons})
+        updated = get_settings()
+        await cq.answer("Removed")
+        await safe_edit(cq.message, file_buttons_text(updated), file_buttons_kb(updated))
+        return
+
     # ---- Request ----
     if data == "st_req_toggle":
         save_settings({"request_enabled": not bool(cfg.get("request_enabled"))})
@@ -1083,6 +1161,52 @@ async def group_or_admin_text(client, message):
                 await message.reply_text("✅ Start Photo നീക്കി!", reply_markup=main_kb(get_settings()))
             else:
                 await message.reply_text("⚠️ ഫോട്ടോ അയക്കൂ അല്ലെങ്കിൽ `none` എന്ന് അയക്കൂ.")
+            return
+
+        if step == "edit_file_btn":
+            if "|" not in text:
+                await message.reply_text("⚠️ `Button Name | https://example.com` എന്ന ഫോർമാറ്റിൽ അയക്കൂ.")
+                return
+            b_text, b_url = [x.strip() for x in text.split("|", 1)]
+            if not b_text or not b_url.startswith(("http://", "https://", "tg://")):
+                await message.reply_text("⚠️ പേരും ശരിയായ ലിങ്കും (`https://...`) നൽകുക.")
+                return
+            buttons = list(cfg.get("file_buttons", []) or [])
+            idx = state.get("index", -1)
+            if not (0 <= idx < len(buttons)):
+                await message.reply_text("⚠️ ആ Button ഇപ്പോൾ ലഭ്യമല്ല. വീണ്ടും Settings തുറക്കൂ.")
+                ADMIN_STATES.pop(uid, None)
+                return
+            buttons[idx] = {"text": b_text[:64], "url": b_url}
+            save_settings({"file_buttons": buttons})
+            ADMIN_STATES.pop(uid, None)
+            updated = get_settings()
+            await message.reply_text(
+                "✅ **File Button അപ്ഡേറ്റ് ചെയ്തു!**\n\n" + file_buttons_text(updated),
+                reply_markup=file_buttons_kb(updated),
+            )
+            return
+
+        if step == "add_file_btn":
+            if "|" not in text:
+                await message.reply_text("⚠️ `Button Name | https://example.com` എന്ന ഫോർമാറ്റിൽ അയക്കൂ.")
+                return
+            b_text, b_url = [x.strip() for x in text.split("|", 1)]
+            if not b_text or not b_url.startswith(("http://", "https://", "tg://")):
+                await message.reply_text("⚠️ പേരും ശരിയായ ലിങ്കും (`https://...`) നൽകുക.")
+                return
+            buttons = list(cfg.get("file_buttons", []) or [])
+            if len(buttons) >= 20:
+                await message.reply_text("⚠️ പരമാവധി 20 Extra Buttons മാത്രമേ ചേർക്കാൻ കഴിയൂ.")
+                return
+            buttons.append({"text": b_text[:64], "url": b_url})
+            save_settings({"file_buttons": buttons})
+            ADMIN_STATES.pop(uid, None)
+            updated = get_settings()
+            await message.reply_text(
+                f"✅ **File Button added!** ({b_text})\n\n" + file_buttons_text(updated),
+                reply_markup=file_buttons_kb(updated),
+            )
             return
 
         if step == "add_start_btn":
@@ -1335,13 +1459,47 @@ async def index_channel_file(client, message):
     )
 
 
-async def deliver_items(client, chat_id: int, items: list) -> list:
+def delivered_file_markup(cfg: dict):
+    buttons = cfg.get("file_buttons", []) or []
+    rows = []
+    row = []
+    for button in buttons:
+        label = str(button.get("text") or "Link")[:64]
+        url = str(button.get("url") or "")
+        if not label or not url.startswith(("http://", "https://", "tg://")):
+            continue
+        row.append(InlineKeyboardButton(label, url=url))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return InlineKeyboardMarkup(rows) if rows else None
+
+
+async def deliver_items(client, chat_id: int, items: list, user) -> list:
     sent_ids = []
+    cfg = get_settings()
+    caption_template = cfg.get("file_caption") or DEFAULT_SETTINGS["file_caption"]
+    user_name = (getattr(user, "first_name", None) or "User").strip()
+    username = getattr(user, "username", None)
+    username = f"@{username}" if username else user_name
+    extra_markup = delivered_file_markup(cfg)
+
     for it in items:
-        cap = f"**{it['file_name']}**" if it.get("file_name") else None
+        file_name = it.get("file_name") or "File"
+        cap = (
+            caption_template
+            .replace("{file_name}", str(file_name))
+            .replace("{user_name}", user_name)
+            .replace("{username}", username)
+        )[:1024]
         for _ in range(2):
             try:
-                m = await client.copy_message(chat_id, it["chat_id"], it["msg_id"], caption=cap)
+                m = await client.copy_message(
+                    chat_id, it["chat_id"], it["msg_id"],
+                    caption=cap, reply_markup=extra_markup,
+                )
                 sent_ids.append(m.id)
                 break
             except FloodWait as e:
@@ -1352,7 +1510,6 @@ async def deliver_items(client, chat_id: int, items: list) -> list:
         if len(items) > 1:
             await asyncio.sleep(0.5)
     return sent_ids
-
 
 async def file_bot_start(client, message):
     arg = message.command[1] if len(message.command) > 1 else ""
@@ -1372,7 +1529,7 @@ async def file_bot_start(client, message):
         await message.reply_text("❌ ഈ ഫയൽ ഇപ്പോൾ ലഭ്യമല്ല.")
         return
 
-    sent_ids = await deliver_items(client, message.chat.id, target[1])
+    sent_ids = await deliver_items(client, message.chat.id, target[1], message.from_user)
     if not sent_ids:
         await message.reply_text("⚠️ ഫയൽ അയക്കാൻ പറ്റിയില്ല. കുറച്ച് കഴിഞ്ഞ് ശ്രമിക്കൂ.")
         return
